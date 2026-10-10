@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "voltum",
+  "version": "${version}",
+  "name": "Voltum",
+  "description": "Client-side only. Makes player heads and skulls much cheaper to render, with no visual difference. Works with Sodium and Iris.",
+  "authors": [
+    "Palmine38"
+  ],
+  "contact": {
+    "sources": "https://github.com/Palmine38/Voltum"
+  },
+  "license": "LGPL-3.0-only",
+  "icon": "assets/voltum/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "voltum.Voltum"
+    ],
+    "modmenu": [
+      "voltum.modmenu.VoltumModMenu"
+    ]
+  },
+  "mixins": [
+    "voltum.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.15.11",
+    "fabric-api": "*",
+    "minecraft": "${minecraft_dependency}",
+    "java": ">=${java_version}"
+  },
+  "breaks": {
+    "fastheads": "*"
+  },
+  "suggests": {
+    "modmenu": "*"
+  }
+}

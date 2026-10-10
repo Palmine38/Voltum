@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "voltum-gametest",
+  "version": "1.0.0",
+  "name": "Voltum Gametest",
+  "environment": "*",
+  "entrypoints": {
+    "fabric-client-gametest": [
+      "voltum.gametest.FhGameTest"
+    ]
+  },
+  "depends": {
+    "voltum": "*"
+  }
+}

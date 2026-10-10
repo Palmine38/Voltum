@@ -1,0 +1,38 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "voltum.mixin",
+//#if MC >= 26.3
+  "compatibilityLevel": "JAVA_25",
+//#else
+  "compatibilityLevel": "JAVA_21",
+//#endif
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "client": [
+    "BufferBuilderMixin",
+//#if MC < 1.21.9
+    "BufferSourceAccessor",
+//#endif
+//#if MC >= 1.21.6 && MC < 1.21.9
+    "PlayerHeadSpecialRendererMixin",
+//#endif
+//#if MC >= 1.21.9
+    "PlayerSkinRenderCacheMixin",
+//#endif
+//#if MC >= 1.21.11
+    "RenderTypeInvoker",
+//#endif
+//#if MC >= 26.2
+    "LevelExtractorMixin",
+//#else
+    "LevelRendererAccessor",
+//#endif
+    "LevelRendererMixin",
+    "BlockEntityRenderDispatcherMixin",
+    "SkullBlockEntityMixin",
+    "SkullBlockRendererMixin",
+    "TextureManagerAccessor"
+  ]
+}

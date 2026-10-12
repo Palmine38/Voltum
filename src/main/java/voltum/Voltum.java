@@ -11,7 +11,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import voltum.bake.BakedHeads;
+import voltum.bake.BakedBlocks;
 import voltum.config.ConfigValues;
 import voltum.render.HeadRendering;
 
@@ -43,10 +43,10 @@ public class Voltum implements ClientModInitializer {
         MidnightConfig.init(MOD_ID, VoltumConfig.class);
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             HeadRendering.tick();
-            BakedHeads.INSTANCE.tick();
+            BakedBlocks.INSTANCE.tick();
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> onRenderThread(client, () -> {
-            BakedHeads.INSTANCE.clear();
+            BakedBlocks.INSTANCE.clear();
             HeadRendering.clear();
         }));
     }

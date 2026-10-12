@@ -3,7 +3,7 @@
   "id": "voltum",
   "version": "${version}",
   "name": "Voltum",
-  "description": "Client-side only. Makes player heads and skulls much cheaper to render, with no visual difference. Works with Sodium and Iris.",
+  "description": "Client-side only. Makes player heads, skulls, signs, hanging signs and banners much cheaper to render, with no visual difference. Works with Sodium and Iris.",
   "authors": [
     "Palmine38"
   ],
@@ -24,6 +24,7 @@
   "mixins": [
     "voltum.mixins.json"
   ],
+  "accessWidener": "voltum.accesswidener",
   "depends": {
     "fabricloader": ">=0.15.11",
     "fabric-api": "*",

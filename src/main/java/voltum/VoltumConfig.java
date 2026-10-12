@@ -2,6 +2,7 @@ package voltum;
 
 import eu.midnightdust.lib.config.MidnightConfig;
 import voltum.atlas.HeadAtlas;
+import voltum.bake.BakedBlocks;
 
 public class VoltumConfig extends MidnightConfig {
 
@@ -29,12 +30,49 @@ public class VoltumConfig extends MidnightConfig {
     @Entry
     public static boolean headOcclusion = true;
 
+    @Entry
+    public static boolean signsEnabled = true;
+
+    @Entry
+    public static boolean signBake = true;
+
+    @Entry
+    public static boolean signDistanceCulling = false;
+
+    @Entry(min = 8, max = 128)
+    public static int signDistance = 32;
+
+    @Entry
+    public static boolean signOcclusion = true;
+
+    @Entry
+    public static boolean bannersEnabled = true;
+
+    @Entry
+    public static boolean bannerBake = true;
+
+    @Entry
+    public static boolean bannerWave = true;
+
+    @Entry
+    public static boolean bannerDistanceCulling = false;
+
+    @Entry(min = 8, max = 128)
+    public static int bannerDistance = 32;
+
+    @Entry
+    public static boolean bannerOcclusion = true;
+
     public static boolean headCullingActive() {
         return headsEnabled && headDistanceCulling;
     }
 
     public static boolean headOcclusionActive() {
         return headsEnabled && headOcclusion;
+    }
+
+    public static boolean occlusionActive() {
+        return headOcclusionActive() || signsEnabled && signOcclusion || bannersEnabled && bannerOcclusion;
     }
 
     @Override
@@ -45,6 +83,7 @@ public class VoltumConfig extends MidnightConfig {
 
     public static void onChanged() {
         HeadAtlas.INSTANCE.onConfigChanged();
+        BakedBlocks.INSTANCE.clear();
     }
 
 }

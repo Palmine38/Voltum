@@ -43,9 +43,7 @@ public final class UnsortedRenderType extends RenderType {
 
     private UnsortedRenderType(RenderType base) {
         //#if MC >= 1.21.5
-        super(base + "_unsorted", base.bufferSize(), base.affectsCrumbling(), false, () -> {
-        }, () -> {
-        });
+        super(base + "_unsorted", base.bufferSize(), base.affectsCrumbling(), false, base::setupRenderState, base::clearRenderState);
         //#else
         super(base + "_unsorted", base.format(), base.mode(), base.bufferSize(), base.affectsCrumbling(), false, base::setupRenderState, base::clearRenderState);
         //#endif
@@ -54,6 +52,10 @@ public final class UnsortedRenderType extends RenderType {
 
     public static RenderType of(RenderType sorted, Identifier texture) {
         return new UnsortedRenderType(sorted);
+    }
+
+    public RenderType base() {
+        return base;
     }
 
     @Override

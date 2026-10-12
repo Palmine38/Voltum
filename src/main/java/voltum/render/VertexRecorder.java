@@ -2,10 +2,14 @@ package voltum.render;
 
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import it.unimi.dsi.fastutil.floats.FloatArrayList;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import net.minecraft.util.Mth;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryUtil;
+
+import java.util.List;
 
 public final class VertexRecorder implements VertexConsumer {
 
@@ -20,11 +24,15 @@ public final class VertexRecorder implements VertexConsumer {
     private byte[] packed;
     private float[] transformed;
     private int packedVertexSize;
+    private int normalOffset = -1;
+    private int[] periods;
 
     public void clear() {
         data.clear();
         vertex = -STRIDE;
         packed = null;
+        normalOffset = -1;
+        periods = null;
         normals = false;
     }
 
@@ -122,7 +130,8 @@ public final class VertexRecorder implements VertexConsumer {
                 return;
             }
             write(out, ox, oy, oz);
-            pack(bulk.voltum$vertexEnd(), size, count, ox, oy, oz);
+            float[] a = data.elements();
+            pack(bulk.voltum$vertexEnd(), size, count, a[0] + ox, a[1] + oy, a[2] + oz);
             return;
         }
         write(out, ox, oy, oz);
@@ -139,13 +148,64 @@ public final class VertexRecorder implements VertexConsumer {
         if (size == 0) {
             return;
         }
-        if (transformed == null || transformed.length < size) {
+        transform(0, size, pose, normal, ox, oy, oz);
+        flush(out, size);
+    }
+
+    public void replay(VertexConsumer out, IntArrayList starts, List<Matrix4f> poses, List<Matrix3f> normalMatrices) {
+        int size = data.size();
+        if (size == 0) {
+            return;
+        }
+        int parts = starts.size();
+        if (periods == null || periods.length != parts) {
+            periods = new int[parts];
+            for (int p = 0; p < parts; p++) {
+                periods[p] = period(starts.getInt(p), p + 1 < parts ? starts.getInt(p + 1) : size);
+            }
+        }
+        for (int p = 0; p < parts; p++) {
+            int from = starts.getInt(p);
+            transform(from, from + periods[p], poses.get(p), normalMatrices.get(p), 0.0F, 0.0F, 0.0F);
+        }
+        if (out instanceof BulkVertexBuffer bulk && normals && !Shaders.active()) {
+            int vertexSize = bulk.voltum$vertexSize();
+            int count = size / STRIDE;
+            if (packed != null && packedVertexSize == vertexSize && normalOffset >= 0) {
+                copyMoved(bulk.voltum$reserve(count), vertexSize, starts, size);
+                return;
+            }
+            repeat(starts, size);
+            flush(out, size);
+            float[] t = transformed;
+            if (pack(bulk.voltum$vertexEnd(), vertexSize, count, t[0], t[1], t[2])) {
+                normalOffset = findNormal(vertexSize, count);
+            }
+            return;
+        }
+        repeat(starts, size);
+        flush(out, size);
+    }
+
+    private void repeat(IntArrayList starts, int size) {
+        int parts = starts.size();
+        for (int p = 0; p < parts; p++) {
+            int from = starts.getInt(p);
+            int to = p + 1 < parts ? starts.getInt(p + 1) : size;
+            if (periods[p] < to - from) {
+                repeat(from, to, periods[p]);
+            }
+        }
+    }
+
+    private void transform(int from, int to, Matrix4f pose, Matrix3f normal, float ox, float oy, float oz) {
+        if (transformed == null || transformed.length < data.size()) {
             transformed = new float[data.elements().length];
         }
         float[] a = data.elements();
         float[] t = transformed;
         Vector3f v = new Vector3f();
-        for (int i = 0; i < size; i += STRIDE) {
+        for (int i = from; i < to; i += STRIDE) {
             pose.transformPosition(v.set(a[i] + ox, a[i + 1] + oy, a[i + 2] + oz));
             t[i] = v.x;
             t[i + 1] = v.y;
@@ -156,8 +216,47 @@ public final class VertexRecorder implements VertexConsumer {
             t[i + 9] = v.y;
             t[i + 10] = v.z;
         }
-        if (!normals || !SodiumPush.push(out, t, size, STRIDE, 0.0F, 0.0F, 0.0F)) {
-            writeEach(out, t, size, 0.0F, 0.0F, 0.0F);
+    }
+
+    public int period(int from, int to) {
+        float[] a = data.elements();
+        for (int period = STRIDE; period < to - from; period += STRIDE) {
+            if ((to - from) % period != 0 || !sameShape(a, from, from + period)) {
+                continue;
+            }
+            boolean repeats = true;
+            for (int i = from + period; i < to && repeats; i += STRIDE) {
+                repeats = sameShape(a, i, i - period);
+            }
+            if (repeats) {
+                return period;
+            }
+        }
+        return to - from;
+    }
+
+    private static boolean sameShape(float[] a, int i, int j) {
+        return a[i] == a[j] && a[i + 1] == a[j + 1] && a[i + 2] == a[j + 2] && a[i + 8] == a[j + 8] && a[i + 9] == a[j + 9] && a[i + 10] == a[j + 10];
+    }
+
+    private void repeat(int from, int to, int period) {
+        float[] a = data.elements();
+        float[] t = transformed;
+        for (int i = from + period; i < to; i += STRIDE) {
+            int j = i - period;
+            t[i] = t[j];
+            t[i + 1] = t[j + 1];
+            t[i + 2] = t[j + 2];
+            System.arraycopy(a, i + 3, t, i + 3, 5);
+            t[i + 8] = t[j + 8];
+            t[i + 9] = t[j + 9];
+            t[i + 10] = t[j + 10];
+        }
+    }
+
+    private void flush(VertexConsumer out, int size) {
+        if (!normals || !SodiumPush.push(out, transformed, size, STRIDE, 0.0F, 0.0F, 0.0F)) {
+            writeEach(out, transformed, size, 0.0F, 0.0F, 0.0F);
         }
     }
 
@@ -177,21 +276,66 @@ public final class VertexRecorder implements VertexConsumer {
         }
     }
 
-    private void pack(long end, int size, int count, float ox, float oy, float oz) {
+    private boolean pack(long end, int size, int count, float x, float y, float z) {
         if (end == -1L || size < 12) {
-            return;
+            return false;
         }
         int bytes = count * size;
         long start = end - bytes;
-        float[] a = data.elements();
-        if (MemoryUtil.memGetFloat(start) != a[0] + ox || MemoryUtil.memGetFloat(start + 4) != a[1] + oy
-                || MemoryUtil.memGetFloat(start + 8) != a[2] + oz) {
-            return;
+        if (MemoryUtil.memGetFloat(start) != x || MemoryUtil.memGetFloat(start + 4) != y || MemoryUtil.memGetFloat(start + 8) != z) {
+            return false;
         }
         byte[] copy = new byte[bytes];
         MemoryUtil.memByteBuffer(start, bytes).get(copy);
         packed = copy;
         packedVertexSize = size;
+        return true;
+    }
+
+    private int findNormal(int size, int count) {
+        float[] t = transformed;
+        for (int offset = 12; offset + 3 <= size; offset++) {
+            boolean match = true;
+            for (int i = 0; i < count && match; i++) {
+                int v = i * STRIDE;
+                int b = i * size + offset;
+                match = packed[b] == normalByte(t[v + 8]) && packed[b + 1] == normalByte(t[v + 9]) && packed[b + 2] == normalByte(t[v + 10]);
+            }
+            if (match) {
+                return offset;
+            }
+        }
+        return -1;
+    }
+
+    private static byte normalByte(float value) {
+        return (byte) ((int) (Mth.clamp(value, -1.0F, 1.0F) * 127.0F) & 0xFF);
+    }
+
+    private void copyMoved(long address, int size, IntArrayList starts, int total) {
+        MemoryUtil.memByteBuffer(address, packed.length).put(packed);
+        float[] t = transformed;
+        int normal = normalOffset;
+        long p = address;
+        int parts = starts.size();
+        for (int part = 0; part < parts; part++) {
+            int from = starts.getInt(part);
+            int to = part + 1 < parts ? starts.getInt(part + 1) : total;
+            int end = from + periods[part];
+            for (int v = from, j = from; v < to; v += STRIDE) {
+                MemoryUtil.memPutFloat(p, t[j]);
+                MemoryUtil.memPutFloat(p + 4, t[j + 1]);
+                MemoryUtil.memPutFloat(p + 8, t[j + 2]);
+                MemoryUtil.memPutByte(p + normal, normalByte(t[j + 8]));
+                MemoryUtil.memPutByte(p + normal + 1, normalByte(t[j + 9]));
+                MemoryUtil.memPutByte(p + normal + 2, normalByte(t[j + 10]));
+                p += size;
+                j += STRIDE;
+                if (j == end) {
+                    j = from;
+                }
+            }
+        }
     }
 
     private void copy(long address, int size, int count, float ox, float oy, float oz) {

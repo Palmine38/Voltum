@@ -11,7 +11,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 
-public final class HeadOcclusion {
+public final class Occlusion {
 
     private static final int MAX_SLABS = 24;
     private static final int MAX_FOOTPRINT = 36;
@@ -37,12 +37,12 @@ public final class HeadOcclusion {
     private static int budget;
     private static int generation;
 
-    private HeadOcclusion() {
+    private Occlusion() {
     }
 
     public static void beginFrame() {
         Minecraft minecraft = Minecraft.getInstance();
-        enabled = VoltumConfig.headOcclusionActive() && minecraft.level != null;
+        enabled = VoltumConfig.occlusionActive() && minecraft.level != null;
         if (!enabled) {
             clear();
             level = null;
@@ -92,11 +92,15 @@ public final class HeadOcclusion {
     }
 
     public static boolean blockHidden(BlockPos pos, double margin) {
+        return blockHidden(pos, -margin, -margin, -margin, 1 + margin, 1 + margin, 1 + margin);
+    }
+
+    public static boolean blockHidden(BlockPos pos, double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         long key = pos.asLong();
         byte cached = BLOCKS.get(key);
+        unsettled = false;
         if (cached == 0) {
-            unsettled = false;
-            cached = test(pos.getX() - margin, pos.getY() - margin, pos.getZ() - margin, pos.getX() + 1 + margin, pos.getY() + 1 + margin, pos.getZ() + 1 + margin);
+            cached = test(pos.getX() + minX, pos.getY() + minY, pos.getZ() + minZ, pos.getX() + maxX, pos.getY() + maxY, pos.getZ() + maxZ);
             if (!unsettled) {
                 BLOCKS.put(key, cached);
             }

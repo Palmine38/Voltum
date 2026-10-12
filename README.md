@@ -1,7 +1,8 @@
 # Voltum
 
-Client-side Fabric mod that makes player heads and skulls much cheaper to render. Nothing is needed on the server,
-and everything looks like vanilla: heads keep their skins, shader packs see the same geometry. Every feature is
+Client-side Fabric mod that makes player heads, skulls, signs, hanging signs and banners much cheaper to render.
+Nothing is needed on the server, and everything looks like vanilla: heads keep their skins, banners keep waving,
+shader packs see the same geometry. Every feature is
 checked by in-game tests that compare screenshots with and without the mod.
 
 Works with Sodium, Iris (with and without shader packs), Entity Culling and ImmediatelyFast. For item frames and map walls, see Fast
@@ -28,7 +29,8 @@ Put the jar matching your Minecraft version in `mods/`, next to Fabric API:
 
 ## Settings
 
-Mod Menu opens one screen with a switch for everything and every setting explained in its tooltip. Nothing is saved
+Mod Menu opens one screen with three tabs (heads, signs, banners), a switch for each and every setting explained in
+its tooltip. Nothing is saved
 before Apply or Done; Cancel leaves the settings as they were.
 
 ## Why heads are slow
@@ -58,9 +60,16 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
   when the game marks it dirty (block or light change), when the owner of a head changes, and is checked 5 times per
   second. Heads that are being broken, dragon and piglin heads while they animate, and heads whose skin is still
   loading are drawn the normal way. Vanilla's 64 blocks render distance for block entities is kept.
-  - **With Iris shader packs**: baked heads are replayed the way Iris draws block entities (its block entity id
-    written in the vertices, its block entity render type), in the main pass and in the shadow pass, so heads keep
-    their shadows.
+  - **Kept on the GPU** (1.3.0): a baked section is uploaded once to GPU buffers and drawn straight from them every
+    frame, with no copy, upload or sort. Vertices are stored relative to an anchor near the camera, and the model
+    view matrix of each draw carries the anchor to camera offset; the vanilla shaders compute fog from the raw vertex
+    position, so the section is uploaded again when the camera has moved far enough from the anchor for the fog to
+    notice (0.3% of the fog length: half a block in open air, 1/64 of a block under blindness). Opaque layers are
+    drawn right after the block entities, translucent ones where vanilla draws its own, far sections first.
+  - **With Iris shader packs**: baked heads, signs and banners are recorded the way Iris draws block entities (its
+    vertex format, its block entity id written in the vertices) and kept on the GPU too (1.4.0). Each block entity
+    keeps its own id at draw time, inside the block entity phase of the shader pack, in the main pass and in the
+    shadow pass, which has its own queue, so everything keeps its shadows and its shader effects.
 - **Hide far heads** (off by default): heads further than a chosen distance (8 to 128 blocks) are not drawn at all,
   whether they are placed in the world, worn by mobs and armor stands, or shown in item displays and item frames.
 - **Hide heads behind blocks** (on by default): the game only skips heads out of view or in a chunk section hidden by
@@ -69,6 +78,22 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
   the block the camera is in to the box of the head: such a layer hides the head from anywhere in that block, so no
   head appears late when turning or moving. Off in the shadow pass of shader packs and when the camera is inside a
   solid block (spectator).
+- **Signs and banners**: the same baking, done by the game's own renderers into recorders, one chunk section at a
+  time. For signs the text is recorded too (each letter is a quad, glowing text with an outline is drawn nine times),
+  so the text layout is no longer redone every frame; the outline of colored glowing text, which vanilla only draws
+  within 16 blocks, is checked every frame and the section is rebuilt when it changes. Banners are baked with their
+  pole and every pattern layer; the cloth is recorded apart and keeps waving with the exact vanilla wind angle. From
+  1.21.6 the cloth is turned on the GPU: it is uploaded once at angle 0 with the index of its banner, and the game's
+  own entity vertex shader, patched when it is loaded (so a resource pack that changes it still applies), rotates
+  it around its pivot from the game time. On 1.21.4 and 1.21.5, or if the shader cannot be patched, the cloth is
+  moved on the CPU every frame. With shader packs (1.4.0), the cloth of a section is kept as a ready copy in the
+  shader pack's vertex format: each frame only positions, normals and tangents are rewritten, in parallel, with
+  the vertices of a flag shape computed once per banner, and nothing is rewritten while no flag tip has moved by
+  a tenth of a pixel. An option freezes the banners. Obfuscated text and blocks being broken are drawn the normal
+  way. Hide behind blocks and hide far away work like for heads, with a box per kind.
+- **Faster translucent sort**: with shader packs, the game sorts translucent quads (sign text, banner patterns) by
+  distance every frame with a comparator merge sort. Voltum uses a stable radix sort on the same keys, which gives exactly the same
+  order, about ten times faster.
 - **First appearance**: at most 128 skins are copied to the atlas per frame and a section is baked in a few
   milliseconds, so a wall of 1000 new heads appears with a shorter freeze than in vanilla.
 
@@ -102,6 +127,39 @@ the game draws ("every head hidden" is the best any occlusion test could do):
 
 When the heads are in view the test costs nothing measurable.
 
+Baked sections kept on the GPU (1.3.0) against vanilla and against the 1.2.0 way of copying them every frame:
+
+| Scene | vanilla | Voltum 1.2.0 | Voltum 1.3.0 |
+|---|---|---|---|
+| 1.21.8, wall of 1056 signs with text | 116 FPS | 240 FPS | 689 FPS |
+| 1.21.8, wall of 528 banners with 6 patterns, waving | 153 FPS | 191 FPS | 646 FPS |
+| 1.21.8, wall of 1056 heads, all skins different | 41 FPS | 499 FPS | 711 FPS |
+| 1.21.10, signs / banners / heads | 144 / 174 / 56 FPS | 299 / 249 / 643 FPS | 984 / 1000 / 1051 FPS |
+| 26.3, signs / banners / heads | 140 / 176 / 160 FPS | 237 / 211 / 695 FPS | 1414 / 1314 / 1424 FPS |
+
+With the Complementary Reimagined shader pack (Sodium and Iris), same walls, signs / banners / heads (1.4.0, 1.21.5 in 1.4.1):
+
+| Version | vanilla | Voltum 1.2.0 | Voltum 1.4.0 |
+|---|---|---|---|
+| 1.21.4 | 81 / 73 / 41 FPS | 130 / 132 / 291 FPS | 521 / 357 / 505 FPS |
+| 1.21.5 | 78 / 91 / 77 FPS | 125 / 128 / 305 FPS | 507 / 382 / 474 FPS |
+| 1.21.8 (and Entity Culling) | 76 / 90 / 72 FPS | 122 / 128 / 261 FPS | 460 / 389 / 453 FPS |
+| 1.21.10 | 98 / 134 / 34 FPS | 154 / 153 / 322 FPS | 423 / 456 / 517 FPS |
+| 1.21.11 | 91 / 134 / 41 FPS | 143 / 155 / 325 FPS | 455 / 470 / 520 FPS |
+| 26.3 | 97 / 127 / 107 FPS | 157 / 134 / 314 FPS | 661 / 584 / 671 FPS |
+
+Same FPS when walking along the walls.
+
+Same view without any of them: 779 FPS (1.21.8), 1222 FPS (1.21.10), 1617 FPS (26.3). Walking along the walls gives
+the same numbers. 1.21.8: median of 2 rounds, the others: 1 round.
+
+Signs and banners hidden behind blocks (1.21.8, median of 3 rounds):
+
+| Scene | vanilla | Voltum |
+|---|---|---|
+| 1056 signs behind a stone wall | 118 FPS | 921 FPS |
+| 528 banners behind a stone wall | 195 FPS | 939 FPS |
+
 ## Building
 
 ```bash
@@ -127,7 +185,8 @@ passes them but fails in the real game: run `check_jars.sh` before giving jars o
 - `src/main`, `src/gametest`: the only sources, written with Mojang names. Version specific parts use preprocessor
   blocks (`//#if MC >= 1.21.9`, `//#elif`, `//#else`, `//#endif`). Before 1.21.11, `Identifier` and `RenderTypes`
   are renamed back to `ResourceLocation` and `RenderType`.
-- `gradle/preprocess.gradle`: the preprocessor, run before each compilation.
+- `gradle/preprocess.gradle`: the preprocessor, run before each compilation. It also preprocesses
+  `src/main/resources/voltum.accesswidener` when Gradle configures the build.
 - `gradle/common.gradle`: build logic shared by all versions.
 - `versions/<folder>`: one independent Gradle build per Minecraft version.
 - `tools/generate_versions.py`: (re)creates `versions/` from the list of targets.
@@ -141,10 +200,16 @@ The in-game client gametest (`./gradlew runClientGameTest`, `[FH]` lines in the 
    kind, heads behind glass, a skin with semi-transparent hat pixels, armor stands, an item display and an item frame
    with heads, a close-up, a grazing angle, a large wall at the edge of the block entity render distance;
 3. checks that the skins are in the atlas and the heads baked, and the settings screen;
-4. measures walls of 1056 heads, 128 armor stands, 400 item displays, the first appearance of 1056 skins, the hide far
+4. compares screenshots of signs (wall, standing, hanging, six woods, front and back text, glowing text with and
+   without outline, near and past 16 blocks) and banners, with the game frozen by `/tick freeze`; then bakes the
+   banners, steps 37 ticks without rebuilding them and compares with vanilla at the same time, which checks the
+   wind;
+5. measures walls of 1056 heads, 1056 signs, 528 banners, 128 armor stands, 400 item displays, the first appearance of 1056 skins, the hide far
    heads setting, and (`FH_OCCLUSION_ONLY=1`) heads hidden behind a wall.
 
-`FH_BENCH_ONLY=1`, `FH_VISUAL_ONLY=1`, `FH_ROUNDS` and `FH_DIAG=1` narrow the run. `SHADER_PACK=<zip>` turns on that
+`FH_GPU_BENCH=1` (walls of signs, banners and heads, still and walking: vanilla, 1.3.0 and the 1.2.0 path),
+`FH_CPU_BAKE=1` (forces the 1.2.0 path), `FH_OIT=1` (improved transparency on 26.3),
+`FH_BLOCKS_ONLY=1` (signs and banners only), `FH_BENCH_ONLY=1`, `FH_VISUAL_ONLY=1`, `FH_ROUNDS` and `FH_DIAG=1` narrow the run. `SHADER_PACK=<zip>` turns on that
 Iris shader pack (with Sodium and Iris in `EXTRA_MODS_DIR`).
 
 ```bash

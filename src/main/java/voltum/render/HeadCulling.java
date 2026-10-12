@@ -1,12 +1,8 @@
 package voltum.render;
 
-import voltum.render.Cameras;
-import voltum.render.Shaders;
 import com.mojang.blaze3d.vertex.PoseStack;
 import voltum.VoltumConfig;
-import voltum.bake.BakedHeads;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.entity.SkullBlockEntity;
+import voltum.bake.BakedBlocks;
 import net.minecraft.world.phys.Vec3;
 //#if MC >= 1.21.11
 import net.minecraft.client.model.object.skull.DragonHeadModel;
@@ -22,8 +18,6 @@ import net.minecraft.client.model.dragon.DragonHeadModel;
 //#if MC < 26.1
 import net.minecraft.core.Direction;
 //#endif
-import net.minecraft.world.level.block.AbstractSkullBlock;
-import net.minecraft.world.level.block.SkullBlock;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
@@ -42,39 +36,12 @@ public final class HeadCulling {
         level = false;
     }
 
-    public static double limit(double vanilla) {
-        return VoltumConfig.headCullingActive() ? Math.min(vanilla, VoltumConfig.headDistance) : vanilla;
-    }
-
-    public static boolean cull(BlockEntity blockEntity) {
-        if (!(blockEntity instanceof SkullBlockEntity)) {
-            return false;
-        }
-        if (VoltumConfig.headCullingActive()) {
-            Vec3 camera = Cameras.position();
-            double distance = VoltumConfig.headDistance;
-            if (blockEntity.getBlockPos().distToCenterSqr(camera) >= distance * distance) {
-                return true;
-            }
-        }
-        return HeadOcclusion.active() && !BakedHeads.INSTANCE.isBaked(blockEntity) && !Shaders.shadowPass() && occluded(blockEntity);
-    }
-
-    public static boolean occluded(BlockEntity blockEntity) {
-        if (blockEntity.getBlockState().getBlock() instanceof AbstractSkullBlock skull) {
-            SkullBlock.Type type = skull.getType();
-            double margin = type == SkullBlock.Types.DRAGON ? 1.0 : type == SkullBlock.Types.PIGLIN ? 0.5 : 0.0;
-            return HeadOcclusion.blockHidden(blockEntity.getBlockPos(), margin);
-        }
-        return false;
-    }
-
     //#if MC >= 26.1
     public static boolean cull(PoseStack poseStack, SkullModelBase model) {
     //#else
     public static boolean cull(PoseStack poseStack, Direction direction, SkullModelBase model) {
     //#endif
-        if (!level || BakedHeads.INSTANCE.isRecording()) {
+        if (!level || BakedBlocks.INSTANCE.isRecording()) {
             return false;
         }
         Matrix4f pose = poseStack.last().pose();
@@ -87,7 +54,7 @@ public final class HeadCulling {
                 return true;
             }
         }
-        if (HeadOcclusion.active() && model != null && !Shaders.shadowPass()) {
+        if (Occlusion.active() && VoltumConfig.headOcclusionActive() && model != null && !Shaders.shadowPass()) {
             float half;
             float bottom;
             float top;
@@ -128,7 +95,7 @@ public final class HeadCulling {
                 maxZ = Math.max(maxZ, corner.z);
             }
             Vec3 camera = Cameras.position();
-            return HeadOcclusion.boxHidden(camera.x + minX, camera.y + minY, camera.z + minZ, camera.x + maxX, camera.y + maxY, camera.z + maxZ);
+            return Occlusion.boxHidden(camera.x + minX, camera.y + minY, camera.z + minZ, camera.x + maxX, camera.y + maxY, camera.z + maxZ);
         }
         return false;
     }

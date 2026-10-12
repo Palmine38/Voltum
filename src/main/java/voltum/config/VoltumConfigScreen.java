@@ -19,11 +19,15 @@ public class VoltumConfigScreen extends Screen {
     private static final int WIDTH = 200;
     private static final int SPACING = 4;
     private static final int[] DISTANCES = {8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128};
-    private static final String[] OPTIONS = {"headsEnabled", "headAtlas", "headBatching", "headSkinCache", "headBake", "headDistanceCulling", "headDistance", "headOcclusion"};
+    private static final String[] OPTIONS = {"headsEnabled", "headAtlas", "headBatching", "headSkinCache", "headBake", "headDistanceCulling", "headDistance", "headOcclusion",
+            "signsEnabled", "signBake", "signDistanceCulling", "signDistance", "signOcclusion",
+            "bannersEnabled", "bannerBake", "bannerWave", "bannerDistanceCulling", "bannerDistance", "bannerOcclusion"};
+    private static final String[] PAGES = {"heads", "signs", "banners"};
 
     private final Screen parent;
     private final ConfigValues values;
     private HeaderAndFooterLayout layout;
+    private int page;
 
     public VoltumConfigScreen(Screen parent) {
         super(Component.translatable(KEY + "title"));
@@ -38,15 +42,44 @@ public class VoltumConfigScreen extends Screen {
 
         GridLayout grid = new GridLayout().spacing(SPACING);
         GridLayout.RowHelper rows = grid.createRowHelper(2);
-        boolean on = values.bool("headsEnabled");
-        rows.addChild(toggle("headsEnabled", WIDTH * 2 + SPACING), 2);
-        rows.addChild(activeIf(toggle("headDistanceCulling", WIDTH), on));
-        rows.addChild(activeIf(new StepSlider("headDistance", DISTANCES), on && values.bool("headDistanceCulling")));
-        rows.addChild(activeIf(toggle("headOcclusion", WIDTH), on));
-        rows.addChild(activeIf(toggle("headAtlas", WIDTH), on));
-        rows.addChild(activeIf(toggle("headBake", WIDTH), on));
-        rows.addChild(activeIf(toggle("headBatching", WIDTH), on && values.bool("headAtlas")));
-        rows.addChild(activeIf(toggle("headSkinCache", WIDTH), on), 2);
+        LinearLayout tabs = LinearLayout.horizontal().spacing(SPACING);
+        int tabWidth = (WIDTH * 2 + SPACING - SPACING * (PAGES.length - 1)) / PAGES.length;
+        for (int i = 0; i < PAGES.length; i++) {
+            int target = i;
+            Button tab = Button.builder(Component.translatable(KEY + "page." + PAGES[i]), b -> {
+                page = target;
+                rebuildWidgets();
+            }).width(tabWidth).build();
+            tab.active = i != page;
+            tabs.addChild(tab);
+        }
+        rows.addChild(tabs, 2);
+        if (page == 0) {
+            boolean on = values.bool("headsEnabled");
+            rows.addChild(toggle("headsEnabled", WIDTH * 2 + SPACING), 2);
+            rows.addChild(activeIf(toggle("headDistanceCulling", WIDTH), on));
+            rows.addChild(activeIf(new StepSlider("headDistance", DISTANCES), on && values.bool("headDistanceCulling")));
+            rows.addChild(activeIf(toggle("headOcclusion", WIDTH), on));
+            rows.addChild(activeIf(toggle("headAtlas", WIDTH), on));
+            rows.addChild(activeIf(toggle("headBake", WIDTH), on));
+            rows.addChild(activeIf(toggle("headBatching", WIDTH), on && values.bool("headAtlas")));
+            rows.addChild(activeIf(toggle("headSkinCache", WIDTH), on), 2);
+        } else if (page == 1) {
+            boolean on = values.bool("signsEnabled");
+            rows.addChild(toggle("signsEnabled", WIDTH * 2 + SPACING), 2);
+            rows.addChild(activeIf(toggle("signDistanceCulling", WIDTH), on));
+            rows.addChild(activeIf(new StepSlider("signDistance", DISTANCES), on && values.bool("signDistanceCulling")));
+            rows.addChild(activeIf(toggle("signOcclusion", WIDTH), on));
+            rows.addChild(activeIf(toggle("signBake", WIDTH), on));
+        } else {
+            boolean on = values.bool("bannersEnabled");
+            rows.addChild(toggle("bannersEnabled", WIDTH * 2 + SPACING), 2);
+            rows.addChild(activeIf(toggle("bannerDistanceCulling", WIDTH), on));
+            rows.addChild(activeIf(new StepSlider("bannerDistance", DISTANCES), on && values.bool("bannerDistanceCulling")));
+            rows.addChild(activeIf(toggle("bannerOcclusion", WIDTH), on));
+            rows.addChild(activeIf(toggle("bannerBake", WIDTH), on));
+            rows.addChild(activeIf(toggle("bannerWave", WIDTH), on && values.bool("bannerBake")), 2);
+        }
         rows.addChild(button(Component.translatable(KEY + "resetAll"), KEY + "resetAll.tooltip", () -> {
             values.reset(OPTIONS);
             rebuildWidgets();

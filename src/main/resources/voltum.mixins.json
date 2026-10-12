@@ -24,14 +24,33 @@
 //#if MC >= 1.21.11
     "RenderTypeInvoker",
 //#endif
+//#if MC >= 1.21.6
+    "FogRendererMixin",
+    "ShaderCompilationCacheMixin",
+//#endif
+//#if MC >= 1.21.9
+    "FeatureRenderDispatcherMixin",
+//#endif
+//#if MC >= 26.2
+    "FeatureRenderDispatcherShadowMixin",
+//#endif
+//#if MC >= 26.3
+    "SubmitNodeCollectionMixin",
+//#endif
 //#if MC >= 26.2
     "LevelExtractorMixin",
 //#else
     "LevelRendererAccessor",
 //#endif
     "LevelRendererMixin",
+    "BlockEntityMixin",
     "BlockEntityRenderDispatcherMixin",
+    "MeshDataSortStateMixin",
+    "SignBlockEntityMixin",
+//#if MC < 1.21.9
+    "BannerRendererMixin",
     "SkullBlockEntityMixin",
+//#endif
     "SkullBlockRendererMixin",
     "TextureManagerAccessor"
   ]

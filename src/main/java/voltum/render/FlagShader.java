@@ -38,6 +38,11 @@ public final class FlagShader {
     public static final String UNIFORM = "VoltumFlags";
     private static final String NAMESPACE = "voltum";
     private static final String PREFIX = "flag/";
+    private static final String FOG_PREFIX = "fog/";
+    private static final String FLAG_FOG_PREFIX = "flagfog/";
+    private static final Pattern FOG = Pattern.compile("\\b(fog_spherical_distance|fog_cylindrical_distance)\\s*\\(\\s*(voltum_Position|Position)\\s*\\)");
+    private static final Pattern PROJECTED = Pattern.compile("ProjMat\\s*\\*\\s*ModelViewMat\\s*\\*\\s*vec4\\s*\\(\\s*(voltum_Position|Position)\\s*,\\s*1\\.0\\s*\\)");
+    private static final Pattern POSITION = Pattern.compile("\\b(voltum_Position|Position)\\b");
     private static final Pattern MAIN = Pattern.compile("void\\s+main\\s*\\(\\s*\\)\\s*\\{");
     private static final Pattern INPUTS = Pattern.compile("\\b(Position|Normal|UV1)\\b");
     private static final String[] DECLARATIONS = {"in vec3 Position;", "in vec3 Normal;", "in ivec2 UV1;"};
@@ -90,6 +95,8 @@ public final class FlagShader {
             """;
 
     private static final Map<RenderPipeline, RenderPipeline> PIPELINES = new IdentityHashMap<>();
+    private static final Map<RenderPipeline, RenderPipeline> FOG_PIPELINES = new IdentityHashMap<>();
+    private static final Map<RenderPipeline, RenderPipeline> FLAG_FOG_PIPELINES = new IdentityHashMap<>();
 
     private FlagShader() {
     }
@@ -97,8 +104,8 @@ public final class FlagShader {
     //#if MC >= 26.3
     private static final Set<RenderPipeline> INVALID = Collections.newSetFromMap(new IdentityHashMap<>());
 
-    public static RenderPipeline pipeline(RenderPipeline base) {
-        RenderPipeline pipeline = PIPELINES.computeIfAbsent(base, FlagShader::derive);
+    private static RenderPipeline pipeline(RenderPipeline base, Map<RenderPipeline, RenderPipeline> cache, String prefix) {
+        RenderPipeline pipeline = cache.computeIfAbsent(base, b -> derive(b, prefix));
         if (INVALID.contains(pipeline)) {
             return null;
         }
@@ -109,13 +116,22 @@ public final class FlagShader {
         return pipeline;
     }
     //#else
-    public static RenderPipeline pipeline(RenderPipeline base) {
-        RenderPipeline pipeline = PIPELINES.computeIfAbsent(base, FlagShader::derive);
+    private static RenderPipeline pipeline(RenderPipeline base, Map<RenderPipeline, RenderPipeline> cache, String prefix) {
+        RenderPipeline pipeline = cache.computeIfAbsent(base, b -> derive(b, prefix));
         return RenderSystem.getDevice().precompilePipeline(pipeline).isValid() ? pipeline : null;
     }
     //#endif
 
-    private static RenderPipeline derive(RenderPipeline base) {
+    public static RenderPipeline pipeline(RenderPipeline base) {
+        return pipeline(base, PIPELINES, PREFIX);
+    }
+
+    public static RenderPipeline fog(RenderPipeline base, boolean flag) {
+        return flag ? pipeline(base, FLAG_FOG_PIPELINES, FLAG_FOG_PREFIX) : pipeline(base, FOG_PIPELINES, FOG_PREFIX);
+    }
+
+    private static RenderPipeline derive(RenderPipeline base, String prefix) {
+        boolean flag = !prefix.equals(FOG_PREFIX);
         //#if MC >= 26.3
         Identifier vertex = base.getShaders().get(ShaderType.VERTEX);
         //#else
@@ -129,8 +145,8 @@ public final class FlagShader {
         //#endif
             globals |= uniform.name().equals("Globals");
         }
-        Identifier shader = Identifier.fromNamespaceAndPath(NAMESPACE, PREFIX + vertex.getNamespace() + "/" + vertex.getPath());
-        Identifier location = Identifier.fromNamespaceAndPath(NAMESPACE, "pipeline/flag/" + base.getLocation().getNamespace() + "/" + base.getLocation().getPath());
+        Identifier shader = Identifier.fromNamespaceAndPath(NAMESPACE, prefix + vertex.getNamespace() + "/" + vertex.getPath());
+        Identifier location = Identifier.fromNamespaceAndPath(NAMESPACE, "pipeline/" + prefix + base.getLocation().getNamespace() + "/" + base.getLocation().getPath());
         //#if MC >= 26.3
         ColorTargetState[] targets = base.getColorTargetStates().toArray(new ColorTargetState[0]);
         int active = targets.length;
@@ -145,8 +161,10 @@ public final class FlagShader {
                         Optional.of(base.isCull()), base.getVertexFormatBindings().toArray(new VertexFormat[0]), Optional.of(base.getPrimitiveTopology()),
                         base.pushConstantSize()))
                 .withLocation(location)
-                .withDepthStencilState(Optional.ofNullable(base.getDepthStencilState()))
-                .withBindGroupLayout(flags.build());
+                .withDepthStencilState(Optional.ofNullable(base.getDepthStencilState()));
+        if (flag) {
+            builder.withBindGroupLayout(flags.build());
+        }
         //#elif MC >= 26.2
         ColorTargetState[] targets = base.getColorTargetStates().clone();
         int active = 0;
@@ -164,18 +182,22 @@ public final class FlagShader {
                         Optional.ofNullable(base.getDepthStencilState()), Optional.of(base.getPolygonMode()), Optional.of(base.isCull()),
                         base.getVertexFormatBindings().clone(), Optional.of(base.getPrimitiveTopology())))
                 .withLocation(location)
-                .withDepthStencilState(Optional.ofNullable(base.getDepthStencilState()))
-                .withBindGroupLayout(flags.build());
+                .withDepthStencilState(Optional.ofNullable(base.getDepthStencilState()));
+        if (flag) {
+            builder.withBindGroupLayout(flags.build());
+        }
         //#elif MC >= 26.1
         RenderPipeline.Builder builder = RenderPipeline.builder(new RenderPipeline.Snippet(Optional.of(shader), Optional.of(base.getFragmentShader()),
                         Optional.of(base.getShaderDefines()), Optional.of(base.getSamplers()), Optional.of(base.getUniforms()), Optional.of(base.getColorTargetState()),
                         Optional.ofNullable(base.getDepthStencilState()), Optional.of(base.getPolygonMode()), Optional.of(base.isCull()),
                         Optional.of(base.getVertexFormat()), Optional.of(base.getVertexFormatMode())))
                 .withLocation(location)
-                .withDepthStencilState(Optional.ofNullable(base.getDepthStencilState()))
-                .withUniform(UNIFORM, UniformType.UNIFORM_BUFFER);
-        if (!globals) {
-            builder.withUniform("Globals", UniformType.UNIFORM_BUFFER);
+                .withDepthStencilState(Optional.ofNullable(base.getDepthStencilState()));
+        if (flag) {
+            builder.withUniform(UNIFORM, UniformType.UNIFORM_BUFFER);
+            if (!globals) {
+                builder.withUniform("Globals", UniformType.UNIFORM_BUFFER);
+            }
         }
         //#else
         RenderPipeline.Builder builder = RenderPipeline.builder(new RenderPipeline.Snippet(Optional.of(shader), Optional.of(base.getFragmentShader()),
@@ -185,25 +207,63 @@ public final class FlagShader {
                         Optional.of(base.getVertexFormatMode())))
                 .withLocation(location)
                 .withPolygonMode(base.getPolygonMode())
-                .withDepthBias(base.getDepthBiasScaleFactor(), base.getDepthBiasConstant())
-                .withUniform(UNIFORM, UniformType.UNIFORM_BUFFER);
-        if (!globals) {
-            builder.withUniform("Globals", UniformType.UNIFORM_BUFFER);
+                .withDepthBias(base.getDepthBiasScaleFactor(), base.getDepthBiasConstant());
+        if (flag) {
+            builder.withUniform(UNIFORM, UniformType.UNIFORM_BUFFER);
+            if (!globals) {
+                builder.withUniform("Globals", UniformType.UNIFORM_BUFFER);
+            }
         }
         //#endif
         return builder.build();
     }
 
-    public static Identifier original(Identifier id) {
-        if (!id.getNamespace().equals(NAMESPACE) || !id.getPath().startsWith(PREFIX)) {
+    private static String prefix(Identifier id) {
+        if (!id.getNamespace().equals(NAMESPACE)) {
             return null;
         }
-        String rest = id.getPath().substring(PREFIX.length());
+        for (String prefix : new String[] {PREFIX, FOG_PREFIX, FLAG_FOG_PREFIX}) {
+            if (id.getPath().startsWith(prefix)) {
+                return prefix;
+            }
+        }
+        return null;
+    }
+
+    public static Identifier original(Identifier id) {
+        String prefix = prefix(id);
+        if (prefix == null) {
+            return null;
+        }
+        String rest = id.getPath().substring(prefix.length());
         int slash = rest.indexOf('/');
         return slash < 0 ? null : Identifier.fromNamespaceAndPath(rest.substring(0, slash), rest.substring(slash + 1));
     }
 
-    public static String patch(String source) {
+    public static String patch(Identifier id, String source) {
+        String prefix = prefix(id);
+        if (FOG_PREFIX.equals(prefix)) {
+            return fog(source);
+        }
+        return FLAG_FOG_PREFIX.equals(prefix) ? fog(flag(source)) : flag(source);
+    }
+
+    private static String fog(String source) {
+        if (source == null || !source.contains("ModelOffset") && !source.contains("dynamictransforms")) {
+            return null;
+        }
+        Matcher main = MAIN.matcher(source);
+        if (!main.find()) {
+            return null;
+        }
+        String body = source.substring(main.end());
+        if (POSITION.matcher(FOG.matcher(PROJECTED.matcher(body).replaceAll("")).replaceAll("")).find()) {
+            return null;
+        }
+        return source.substring(0, main.end()) + FOG.matcher(body).replaceAll("$1($2 + ModelOffset)");
+    }
+
+    private static String flag(String source) {
         if (source == null) {
             return null;
         }

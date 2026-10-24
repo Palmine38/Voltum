@@ -14,6 +14,7 @@
     "BufferBuilderMixin",
 //#if MC < 1.21.9
     "BufferSourceAccessor",
+    "BufferSourceMixin",
 //#endif
 //#if MC >= 1.21.6 && MC < 1.21.9
     "PlayerHeadSpecialRendererMixin",
@@ -45,6 +46,7 @@
     "LevelRendererMixin",
     "BlockEntityMixin",
     "BlockEntityRenderDispatcherMixin",
+    "EntityRenderDispatcherMixin",
     "MeshDataSortStateMixin",
     "SignBlockEntityMixin",
 //#if MC < 1.21.9

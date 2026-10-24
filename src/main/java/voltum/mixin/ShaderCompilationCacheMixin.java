@@ -21,7 +21,7 @@ public abstract class ShaderCompilationCacheMixin {
     private void voltum$flagShader(Identifier id, ShaderType type, CallbackInfoReturnable<String> cir) {
         Identifier original = FlagShader.original(id);
         if (original != null) {
-            cir.setReturnValue(type == ShaderType.VERTEX ? FlagShader.patch(getShader(original, type)) : null);
+            cir.setReturnValue(type == ShaderType.VERTEX ? FlagShader.patch(id, getShader(original, type)) : null);
         }
     }
 }
@@ -45,7 +45,7 @@ public abstract class ShaderCompilationCacheMixin {
     private void voltum$flagShader(Identifier id, ShaderType type, CallbackInfoReturnable<String> cir) {
         Identifier original = FlagShader.original(id);
         if (original != null) {
-            cir.setReturnValue(type == ShaderType.VERTEX ? FlagShader.patch(getShaderSource(original, type)) : null);
+            cir.setReturnValue(type == ShaderType.VERTEX ? FlagShader.patch(id, getShaderSource(original, type)) : null);
         }
     }
 }

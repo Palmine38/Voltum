@@ -74,6 +74,9 @@ import voltum.render.VertexRecorder;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.nio.ByteBuffer;
@@ -108,8 +111,13 @@ final class SectionMesh {
     static boolean enabled = true;
     static int draws;
     static int lastDraws;
+    static int builds;
+    static long uploads;
+    static boolean insideEntities;
 
     private static final int ANCHOR_BUDGET = 1 << 18;
+    private static final double SORT_SHIFT = 1.0;
+    private static final double SORT_SHIFT_PER_BLOCK = 0.2;
     private static final int FLAGS_PER_TASK = 48;
     private static final double FLAG_REACH = 2.0;
     private static final double MAX_FLAG_PIXELS = 0.1;
@@ -124,6 +132,8 @@ final class SectionMesh {
     private static final ByteBufferBuilder SCRATCH = new ByteBufferBuilder(1 << 20);
     private static final Reference2ObjectOpenHashMap<RenderType, Batch> MAIN_BATCHES = new Reference2ObjectOpenHashMap<>();
     private static final Reference2ObjectOpenHashMap<RenderType, Batch> SHADOW_BATCHES = new Reference2ObjectOpenHashMap<>();
+    private static final Reference2ObjectOpenHashMap<RenderType, Batch> MAIN_ENTITIES = new Reference2ObjectOpenHashMap<>();
+    private static final Reference2ObjectOpenHashMap<RenderType, Batch> SHADOW_ENTITIES = new Reference2ObjectOpenHashMap<>();
     private static final Map<GroupKey, Batch> MAIN_GROUPS = new java.util.HashMap<>();
     private static final Map<GroupKey, Batch> SHADOW_GROUPS = new java.util.HashMap<>();
     private static final List<Batch> MAIN = new ArrayList<>();
@@ -134,11 +144,15 @@ final class SectionMesh {
 
     private final List<Part> parts = new ArrayList<>();
     private final List<Runnable> buffers = new ArrayList<>();
+    private final List<Runnable> fixedBuffers = new ArrayList<>();
+    private boolean camera;
+    private boolean fogged;
     private double anchorX;
     private double anchorY;
     private double anchorZ;
     private boolean built;
     private boolean animated;
+    private boolean[] members;
     private final List<Part> movingParts = new ArrayList<>();
     private final List<Template> templates = new ArrayList<>();
 
@@ -157,13 +171,13 @@ final class SectionMesh {
 
     //#if MC >= 1.21.6
     private record Part(RenderType type, RenderPipeline pipeline, GpuBuffer vertices, GpuBuffer indices, IndexType indexType, int indexCount,
-                        GpuBuffer flags, int group) {
+                        GpuBuffer flags, int group, boolean fixed, boolean fog) {
     }
     //#elif MC >= 1.21.5
-    private record Part(RenderType type, GpuBuffer vertices, GpuBuffer indices, IndexType indexType, int indexCount, int group) {
+    private record Part(RenderType type, GpuBuffer vertices, GpuBuffer indices, IndexType indexType, int indexCount, int group, boolean fixed) {
     }
     //#else
-    private record Part(RenderType type, VertexBuffer buffer, int group) {
+    private record Part(RenderType type, VertexBuffer buffer, int group, boolean fixed) {
     }
     //#endif
 
@@ -187,6 +201,7 @@ final class SectionMesh {
         //#endif
 
         int group;
+        boolean entity;
 
         Batch(RenderType type) {
             this.type = type;
@@ -236,8 +251,12 @@ final class SectionMesh {
     }
 
     static boolean queue(BakedBlocks.Section section, PoseStack.Pose pose, float ox, float oy, float oz, long gameTime, float partialTick) {
+        return queue(section, pose, ox, oy, oz, gameTime, partialTick, null);
+    }
+
+    static boolean queue(BakedBlocks.Section section, PoseStack.Pose pose, float ox, float oy, float oz, long gameTime, float partialTick, boolean[] members) {
         boolean shadow = section.shaders && Shaders.shadowPass();
-        if (!usable(section, pose, shadow)) {
+        if (!usable(section, pose, shadow) || members != null && section.shaders && moving(section)) {
             return false;
         }
         Matrix4f matrix = pose.pose();
@@ -245,16 +264,24 @@ final class SectionMesh {
         if (mesh == null) {
             mesh = section.mesh = new SectionMesh();
         }
-        if (shadow ? !mesh.built : !mesh.anchor(section, ox + matrix.m30(), oy + matrix.m31(), oz + matrix.m32())) {
+        if (shadow ? !mesh.built || !mesh.same(members, section.members.size()) : !mesh.anchor(section, ox + matrix.m30(), oy + matrix.m31(), oz + matrix.m32(), members)) {
             return false;
         }
         Matrix4f placed = new Matrix4f(matrix).translate((float) (mesh.anchorX - section.originX) + ox, (float) (mesh.anchorY - section.originY) + oy,
                 (float) (mesh.anchorZ - section.originZ) + oz);
         Placement shift = new Placement(placed, matrix.transformPosition(new Vector3f(ox + 8.0F, oy + 8.0F, oz + 8.0F)).lengthSquared());
+        Placement fixed = null;
         for (Part part : mesh.parts) {
-            Batch batch = batch(part.type);
+            Batch batch = batch(part.type, 0, section.entity);
             batch.parts.add(part);
-            batch.shifts.add(shift);
+            if (part.fixed) {
+                if (fixed == null) {
+                    fixed = new Placement(new Matrix4f(matrix).translate(ox, oy, oz), shift.distance());
+                }
+                batch.shifts.add(fixed);
+            } else {
+                batch.shifts.add(shift);
+            }
         }
         if (!mesh.animated && section.shaders) {
             Vec3 camera = Cameras.position();
@@ -277,7 +304,7 @@ final class SectionMesh {
                 }
                 for (Map.Entry<RenderType, BakedBlocks.MovingLayer> layer : group.moving.entrySet()) {
                     if (!layer.getValue().recorder.data.isEmpty()) {
-                        layer.getValue().replay(batch(layer.getKey(), group.id).moving(), pose, ox, oy, oz, gameTime, partialTick);
+                        layer.getValue().replay(batch(layer.getKey(), group.id).moving(), pose, ox, oy, oz, gameTime, partialTick, members);
                     }
                 }
             }
@@ -288,6 +315,27 @@ final class SectionMesh {
         return true;
     }
 
+
+    private static boolean moving(BakedBlocks.Section section) {
+        for (BakedBlocks.Group group : section.groups) {
+            if (!group.moving.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean same(boolean[] mask, int count) {
+        if (mask == null || members == null) {
+            return mask == members;
+        }
+        for (int i = 0; i < count; i++) {
+            if (mask[i] != members[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     private void moving(BakedBlocks.Section section, Vec3 camera, float ox, float oy, float oz, long gameTime, float partialTick) {
         if (movingFrame == frame) {
@@ -373,12 +421,12 @@ final class SectionMesh {
                 Template template = templates.get(i);
                 //#if MC >= 1.21.6
                 GpuBuffer vertices = RenderSystem.getDevice().createBuffer(() -> "Voltum moving vertices", GpuBuffer.USAGE_VERTEX, data[i]);
-                movingParts.add(new Part(template.type, null, vertices, null, template.indexType, template.indexCount, null, template.group));
+                movingParts.add(new Part(template.type, null, vertices, null, template.indexType, template.indexCount, null, template.group, false, false));
                 //#elif MC >= 1.21.5
                 GpuBuffer vertices = RenderSystem.getDevice().createBuffer(() -> "Voltum moving vertices", BufferType.VERTICES, BufferUsage.DYNAMIC_WRITE, data[i]);
-                movingParts.add(new Part(template.type, vertices, null, template.indexType, template.indexCount, template.group));
+                movingParts.add(new Part(template.type, vertices, null, template.indexType, template.indexCount, template.group, false));
                 //#else
-                movingParts.add(new Part(template.type, upload(template, data[i]), template.group));
+                movingParts.add(new Part(template.type, upload(template, data[i]), template.group, false));
                 //#endif
             }
         } catch (InterruptedException e) {
@@ -565,7 +613,7 @@ final class SectionMesh {
         return (byte) ((int) (Math.clamp(value, -1.0F, 1.0F) * 127.0F) & 0xFF);
     }
 
-    private boolean anchor(BakedBlocks.Section section, float x, float y, float z) {
+    private boolean anchor(BakedBlocks.Section section, float x, float y, float z, boolean[] mask) {
         //#if MC < 1.21.6
         FogParameters fog = RenderSystem.getShaderFog();
         if (fog.shape() == FogShape.CYLINDER) {
@@ -574,11 +622,20 @@ final class SectionMesh {
             FogRange.set(fog.start(), fog.end(), Float.MAX_VALUE, Float.MAX_VALUE);
         }
         //#endif
-        if (built) {
+        boolean all = !built;
+        if (built && !same(mask, section.members.size())) {
+            if (budget <= 0) {
+                return false;
+            }
+            all = true;
+        } else if (built) {
+            if (!camera) {
+                return true;
+            }
             double sx = anchorX - section.originX + x;
             double sy = anchorY - section.originY + y;
             double sz = anchorZ - section.originZ + z;
-            double shift = FogRange.shift(far(section, x, y, z));
+            double shift = fogged ? FogRange.shift(far(section, x, y, z)) : Math.max(SORT_SHIFT, SORT_SHIFT_PER_BLOCK * near(section, x, y, z));
             if (sx * sx + sy * sy + sz * sz <= shift * shift || budget <= 0) {
                 return true;
             }
@@ -587,7 +644,8 @@ final class SectionMesh {
         double ay = section.originY - (double) y;
         double az = section.originZ - (double) z;
         try {
-            build(section, ax, ay, az);
+            members = mask == null ? null : Arrays.copyOf(mask, section.members.size());
+            build(section, ax, ay, az, all);
         } catch (RuntimeException e) {
             Voltum.LOGGER.warn("Could not keep baked blocks on the GPU, they are copied each frame instead", e);
             broken = true;
@@ -604,8 +662,32 @@ final class SectionMesh {
         return Math.max(Math.sqrt(fx * fx + fz * fz), fy);
     }
 
-    private void build(BakedBlocks.Section section, double ax, double ay, double az) {
-        close();
+    private static double near(BakedBlocks.Section section, float x, float y, float z) {
+        double nx = Math.max(0.0, Math.max(section.minX - section.originX + x, section.originX - section.maxX - x));
+        double ny = Math.max(0.0, Math.max(section.minY - section.originY + y, section.originY - section.maxY - y));
+        double nz = Math.max(0.0, Math.max(section.minZ - section.originZ + z, section.originZ - section.maxZ - z));
+        return Math.sqrt(nx * nx + ny * ny + nz * nz);
+    }
+
+    //#if MC >= 1.21.6
+    private static RenderPipeline fog(BakedBlocks.Section section, RenderType type) {
+        if (section.shaders) {
+            return null;
+        }
+        RenderType target = target(type);
+        return target == null ? null : FlagShader.fog(pipeline(target), false);
+    }
+    //#endif
+
+    private void build(BakedBlocks.Section section, double ax, double ay, double az, boolean all) {
+        builds++;
+        if (all) {
+            close();
+        } else {
+            closeCamera();
+        }
+        camera = false;
+        fogged = false;
         anchorX = ax;
         anchorY = ay;
         anchorZ = az;
@@ -615,7 +697,7 @@ final class SectionMesh {
         try {
             for (BakedBlocks.Group group : section.groups) {
                 if (section.shaders) {
-                    IrisCompat.setBlockEntity(group.id);
+                    IrisCompat.setIds(group.id);
                 }
                 for (Map.Entry<RenderType, VertexRecorder> layer : group.layers.entrySet()) {
                     VertexRecorder recorder = layer.getValue();
@@ -623,14 +705,42 @@ final class SectionMesh {
                         continue;
                     }
                     RenderType type = layer.getKey();
+                    //#if MC >= 1.21.6
+                    RenderPipeline fog = fog(section, type);
+                    boolean fixed = fog != null && !type.sortOnUpload();
+                    //#else
+                    boolean fixed = false;
+                    //#endif
+                    if (fixed && !all) {
+                        continue;
+                    }
+                    if (!fixed) {
+                        camera = true;
+                        //#if MC >= 1.21.6
+                        fogged |= fog == null;
+                        //#else
+                        fogged = true;
+                        //#endif
+                    }
                     BufferBuilder builder = builder(SCRATCH, type);
-                    recorder.replay(builder, ox, oy, oz);
+                    if (members != null) {
+                        recorder.replay(builder, members, null, null, fixed ? 0.0F : ox, fixed ? 0.0F : oy, fixed ? 0.0F : oz);
+                    } else if (fixed) {
+                        recorder.replay(builder, 0.0F, 0.0F, 0.0F);
+                    } else {
+                        recorder.replay(builder, ox, oy, oz);
+                    }
+                    //#if MC >= 1.21.6
+                    upload(type, fog, builder, null, group.id, fixed, fog != null);
+                    //#else
                     upload(type, builder, group.id);
+                    //#endif
                 }
             }
         } finally {
             if (section.shaders) {
                 IrisCompat.setBlockEntity(0);
+                IrisCompat.resetIds(section.entity);
             }
         }
         animated = !section.shaders && animate(section, ox, oy, oz);
@@ -638,28 +748,26 @@ final class SectionMesh {
     }
 
     //#if MC >= 1.21.6
-    private void upload(RenderType type, BufferBuilder builder, int group) {
-        upload(type, null, builder, null, group);
-    }
-
-    private void upload(RenderType type, RenderPipeline pipeline, BufferBuilder builder, GpuBuffer flags, int group) {
+    private void upload(RenderType type, RenderPipeline pipeline, BufferBuilder builder, GpuBuffer flags, int group, boolean fixed, boolean fog) {
         MeshData mesh = builder.build();
         if (mesh == null) {
             return;
         }
         try (mesh) {
             budget -= mesh.drawState().vertexCount();
+            uploads += mesh.drawState().vertexCount();
             if (type.sortOnUpload()) {
                 mesh.sortQuads(SCRATCH, RenderSystem.getProjectionType().vertexSorting());
             }
+            List<Runnable> owner = fixed ? fixedBuffers : buffers;
             GpuBuffer vertices = RenderSystem.getDevice().createBuffer(() -> "Voltum baked vertices", GpuBuffer.USAGE_VERTEX, mesh.vertexBuffer());
-            buffers.add(vertices::close);
+            owner.add(vertices::close);
             GpuBuffer indices = null;
             if (mesh.indexBuffer() != null) {
                 indices = RenderSystem.getDevice().createBuffer(() -> "Voltum baked indices", GpuBuffer.USAGE_INDEX, mesh.indexBuffer());
-                buffers.add(indices::close);
+                owner.add(indices::close);
             }
-            parts.add(new Part(type, pipeline, vertices, indices, mesh.drawState().indexType(), mesh.drawState().indexCount(), flags, group));
+            parts.add(new Part(type, pipeline, vertices, indices, mesh.drawState().indexType(), mesh.drawState().indexCount(), flags, group, fixed, fog));
         }
     }
     //#elif MC >= 1.21.5
@@ -670,6 +778,7 @@ final class SectionMesh {
         }
         try (mesh) {
             budget -= mesh.drawState().vertexCount();
+            uploads += mesh.drawState().vertexCount();
             if (type.sortOnUpload()) {
                 mesh.sortQuads(SCRATCH, RenderSystem.getProjectionType().vertexSorting());
             }
@@ -680,7 +789,7 @@ final class SectionMesh {
                 indices = RenderSystem.getDevice().createBuffer(() -> "Voltum baked indices", BufferType.INDICES, BufferUsage.STATIC_WRITE, mesh.indexBuffer());
                 buffers.add(indices::close);
             }
-            parts.add(new Part(type, vertices, indices, mesh.drawState().indexType(), mesh.drawState().indexCount(), group));
+            parts.add(new Part(type, vertices, indices, mesh.drawState().indexType(), mesh.drawState().indexCount(), group, false));
         }
     }
     //#else
@@ -690,6 +799,7 @@ final class SectionMesh {
             return;
         }
         budget -= mesh.drawState().vertexCount();
+        uploads += mesh.drawState().vertexCount();
         if (type.sortOnUpload()) {
             mesh.sortQuads(SCRATCH, RenderSystem.getProjectionType().vertexSorting());
         }
@@ -698,7 +808,7 @@ final class SectionMesh {
         buffer.bind();
         buffer.upload(mesh);
         VertexBuffer.unbind();
-        parts.add(new Part(type, buffer, group));
+        parts.add(new Part(type, buffer, group, false));
     }
     //#endif
 
@@ -711,6 +821,7 @@ final class SectionMesh {
         Reference2IntOpenHashMap<BakedBlocks.Flag> indices = new Reference2IntOpenHashMap<>();
         Reference2IntOpenHashMap<BakedBlocks.Flag> overlays = new Reference2IntOpenHashMap<>();
         Reference2ObjectOpenHashMap<RenderType, RenderPipeline> pipelines = new Reference2ObjectOpenHashMap<>();
+        Set<RenderType> fogs = Collections.newSetFromMap(new IdentityHashMap<>());
         for (BakedBlocks.Group group : section.groups) {
             for (Map.Entry<RenderType, BakedBlocks.MovingLayer> layer : group.moving.entrySet()) {
                 BakedBlocks.MovingLayer moving = layer.getValue();
@@ -721,7 +832,14 @@ final class SectionMesh {
                 if (!flagInputs(type)) {
                     return false;
                 }
-                RenderPipeline pipeline = FlagShader.pipeline(pipeline(target(type)));
+                RenderPipeline base = pipeline(target(type));
+                RenderPipeline pipeline = FlagShader.fog(base, true);
+                if (pipeline == null) {
+                    pipeline = FlagShader.pipeline(base);
+                    fogged = true;
+                } else {
+                    fogs.add(type);
+                }
                 if (pipeline == null) {
                     return false;
                 }
@@ -758,8 +876,9 @@ final class SectionMesh {
                     }
                     RenderType type = layer.getKey();
                     BufferBuilder builder = builder(SCRATCH, type);
-                    still(moving, indices, builder, ox, oy, oz);
-                    upload(type, pipelines.get(type), builder, flags, group.id);
+                    still(moving, indices, members, builder, ox, oy, oz);
+                    camera = true;
+                    upload(type, pipelines.get(type), builder, flags, group.id, false, fogs.contains(type));
                 }
             }
         } finally {
@@ -799,13 +918,17 @@ final class SectionMesh {
         return v.mul(c).add(cross).add(along).add(pivot);
     }
 
-    private static void still(BakedBlocks.MovingLayer moving, Reference2IntOpenHashMap<BakedBlocks.Flag> indices, BufferBuilder builder, float ox, float oy, float oz) {
+    private static void still(BakedBlocks.MovingLayer moving, Reference2IntOpenHashMap<BakedBlocks.Flag> indices, boolean[] members, BufferBuilder builder,
+                              float ox, float oy, float oz) {
         float[] a = moving.recorder.data.elements();
         int size = moving.recorder.data.size();
         Vector3f position = new Vector3f();
         Vector3f normal = new Vector3f();
         Matrix3f normals = new Matrix3f();
         for (int part = 0; part < moving.flags.size(); part++) {
+            if (members != null && !members[moving.members.getInt(part)]) {
+                continue;
+            }
             BakedBlocks.Flag flag = moving.flags.get(part);
             Matrix4f still = new Matrix4f(flag.pivot).mul(flag.inverse);
             still.normal(normals);
@@ -836,8 +959,17 @@ final class SectionMesh {
         angles.clear();
         RETIRED.addAll(buffers);
         buffers.clear();
+        RETIRED.addAll(fixedBuffers);
+        fixedBuffers.clear();
         parts.clear();
         built = false;
+        animated = false;
+    }
+
+    private void closeCamera() {
+        RETIRED.addAll(buffers);
+        buffers.clear();
+        parts.removeIf(part -> !part.fixed);
         animated = false;
     }
 
@@ -853,9 +985,16 @@ final class SectionMesh {
     }
 
     private static Batch batch(RenderType type, int group) {
+        return batch(type, group, false);
+    }
+
+    private static Batch batch(RenderType type, int group, boolean entity) {
         boolean shadow = Shaders.shadowPass();
         Batch batch;
-        if (group == 0) {
+        if (entity) {
+            batch = (shadow ? SHADOW_ENTITIES : MAIN_ENTITIES).computeIfAbsent(type, Batch::new);
+            batch.entity = true;
+        } else if (group == 0) {
             batch = (shadow ? SHADOW_BATCHES : MAIN_BATCHES).computeIfAbsent(type, Batch::new);
         } else {
             batch = (shadow ? SHADOW_GROUPS : MAIN_GROUPS).computeIfAbsent(new GroupKey(type, group), key -> new Batch(key.type));
@@ -870,6 +1009,12 @@ final class SectionMesh {
 
     private record GroupKey(RenderType type, int group) {
     }
+
+    //#if MC >= 1.21.6
+    private static Vector3fc offset(Matrix4f pose) {
+        return new Vector3f(pose.m30(), pose.m31(), pose.m32());
+    }
+    //#endif
 
     private static List<Batch> order() {
         return Shaders.shadowPass() ? SHADOW : MAIN;
@@ -914,10 +1059,14 @@ final class SectionMesh {
     }
 
     private static DynamicUniforms.Transform transform(Matrix4f modelView, Matrix4f textures) {
+        return transform(modelView, textures, NO_OFFSET);
+    }
+
+    private static DynamicUniforms.Transform transform(Matrix4f modelView, Matrix4f textures, Vector3fc offset) {
         //#if MC >= 1.21.11
-        return new DynamicUniforms.Transform(modelView, WHITE, NO_OFFSET, textures);
+        return new DynamicUniforms.Transform(modelView, WHITE, offset, textures);
         //#else
-        return new DynamicUniforms.Transform(modelView, WHITE, NO_OFFSET, textures, RenderSystem.getShaderLineWidth());
+        return new DynamicUniforms.Transform(modelView, WHITE, offset, textures, RenderSystem.getShaderLineWidth());
         //#endif
     }
     //#endif
@@ -976,8 +1125,9 @@ final class SectionMesh {
         DynamicGpuData.Transform[] transforms = new DynamicGpuData.Transform[count];
         int sequential = 0;
         for (int i = 0; i < batch.parts.size(); i++) {
-            transforms[i] = new DynamicGpuData.Transform(new Matrix4f(modelView).mul(batch.shifts.get(i).pose()), WHITE, NO_OFFSET, textures);
             Part part = batch.parts.get(i);
+            Matrix4f pose = batch.shifts.get(i).pose();
+            transforms[i] = new DynamicGpuData.Transform(new Matrix4f(modelView).mul(pose), WHITE, part.fog ? offset(pose) : NO_OFFSET, textures);
             if (part.indices == null) {
                 sequential = Math.max(sequential, part.indexCount);
             }
@@ -1034,14 +1184,14 @@ final class SectionMesh {
         pass.pushDebugGroup(() -> "Voltum baked blocks");
         boolean iris = Shaders.active();
         if (iris) {
-            IrisCompat.beginBlockEntities();
+            IrisCompat.beginPhase(batch.entity);
         }
         try {
             drawParts(pass, batch, prepared, base, iris);
         } finally {
             if (iris) {
-                IrisCompat.setBlockEntity(0);
-                IrisCompat.endBlockEntities();
+                IrisCompat.resetIds(batch.entity);
+                IrisCompat.endPhase(batch.entity);
             }
             pass.popDebugGroup();
         }
@@ -1051,7 +1201,10 @@ final class SectionMesh {
         RenderPipeline current = null;
         for (int i = 0; i < batch.parts.size(); i++) {
             Part part = batch.parts.get(i);
-            RenderPipeline pipeline = part.flags != null ? FlagShader.pipeline(base) : base;
+            RenderPipeline pipeline = part.fog ? FlagShader.fog(base, part.flags != null) : null;
+            if (pipeline == null) {
+                pipeline = part.flags != null ? FlagShader.pipeline(base) : base;
+            }
             if (pipeline == null) {
                 continue;
             }
@@ -1063,7 +1216,7 @@ final class SectionMesh {
                 pass.setUniform(FlagShader.UNIFORM, part.flags);
             }
             if (iris) {
-                IrisCompat.setBlockEntity(part.group);
+                IrisCompat.setIds(part.group);
             }
             pass.setUniform("DynamicTransforms", batch.slices[i]);
             if (part.indices != null) {
@@ -1182,7 +1335,10 @@ final class SectionMesh {
         RenderType type = batch.type;
         if (!batch.parts.isEmpty()) {
             boolean iris = Shaders.active();
-            RenderType state = iris ? IrisCompat.wrap(type) : type;
+            RenderType state = iris && !batch.entity ? IrisCompat.wrap(type) : type;
+            if (iris && batch.entity && !insideEntities) {
+                IrisCompat.beginPhase(true);
+            }
             state.setupRenderState();
             try {
                 //#if MC >= 1.21.5
@@ -1193,7 +1349,7 @@ final class SectionMesh {
                 for (int i = 0; i < batch.parts.size(); i++) {
                     Part part = batch.parts.get(i);
                     if (iris) {
-                        IrisCompat.setBlockEntity(part.group);
+                        IrisCompat.setIds(part.group);
                     }
                     part.buffer.bind();
                     part.buffer.drawWithShader(new Matrix4f(modelView).mul(batch.shifts.get(i).pose()), RenderSystem.getProjectionMatrix(), shader);
@@ -1204,7 +1360,10 @@ final class SectionMesh {
             } finally {
                 state.clearRenderState();
                 if (iris) {
-                    IrisCompat.setBlockEntity(0);
+                    IrisCompat.resetIds(batch.entity);
+                    if (batch.entity && !insideEntities) {
+                        IrisCompat.endPhase(true);
+                    }
                 }
             }
         }
@@ -1251,7 +1410,7 @@ final class SectionMesh {
             for (int i = 0; i < batch.parts.size(); i++) {
                 Part part = batch.parts.get(i);
                 if (iris) {
-                    IrisCompat.setBlockEntity(part.group);
+                    IrisCompat.setIds(part.group);
                 }
                 stack.pushMatrix();
                 stack.mul(batch.shifts.get(i).pose());
@@ -1287,7 +1446,7 @@ final class SectionMesh {
         //#if MC >= 1.21.11
         boolean iris = Shaders.active();
         if (iris) {
-            IrisCompat.beginBlockEntities();
+            IrisCompat.beginPhase(batch.entity);
         }
         //#endif
         //#if MC >= 26.2
@@ -1310,7 +1469,10 @@ final class SectionMesh {
         //#else
         //#if MC < 1.21.11
         boolean iris = Shaders.active();
-        RenderType state = iris ? IrisCompat.wrap(batch.type) : type;
+        RenderType state = iris && !batch.entity ? IrisCompat.wrap(batch.type) : type;
+        if (iris && batch.entity && !insideEntities) {
+            IrisCompat.beginPhase(true);
+        }
         //#else
         RenderType state = type;
         //#endif
@@ -1323,8 +1485,9 @@ final class SectionMesh {
             DynamicUniforms.Transform[] transforms = new DynamicUniforms.Transform[count];
             int sequential = 0;
             for (int i = 0; i < batch.parts.size(); i++) {
-                transforms[i] = transform(new Matrix4f(modelView).mul(batch.shifts.get(i).pose()), textures);
                 Part part = batch.parts.get(i);
+                Matrix4f pose = batch.shifts.get(i).pose();
+                transforms[i] = transform(new Matrix4f(modelView).mul(pose), textures, part.fog ? offset(pose) : NO_OFFSET);
                 if (part.indices == null) {
                     sequential = Math.max(sequential, part.indexCount);
                 }
@@ -1387,7 +1550,7 @@ final class SectionMesh {
                         pass.setUniform(FlagShader.UNIFORM, part.flags);
                     }
                     if (iris) {
-                        IrisCompat.setBlockEntity(part.group);
+                        IrisCompat.setIds(part.group);
                     }
                     pass.setUniform("DynamicTransforms", slices[i]);
                     if (part.indices != null) {
@@ -1423,9 +1586,13 @@ final class SectionMesh {
             state.clearRenderState();
             //#endif
             if (iris) {
-                IrisCompat.setBlockEntity(0);
+                IrisCompat.resetIds(batch.entity);
                 //#if MC >= 1.21.11
-                IrisCompat.endBlockEntities();
+                IrisCompat.endPhase(batch.entity);
+                //#else
+                if (batch.entity && !insideEntities) {
+                    IrisCompat.endPhase(true);
+                }
                 //#endif
             }
         }

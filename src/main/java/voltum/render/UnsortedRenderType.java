@@ -27,6 +27,9 @@ public final class UnsortedRenderType {
 
     public static RenderType of(RenderType sorted, Identifier texture) {
         RenderSetup setup = RenderSetup.builder(RenderPipelines.ENTITY_TRANSLUCENT)
+                //#if MC >= 26.3
+                .setOitPipelines(RenderPipelines.OIT_ENTITY)
+                //#endif
                 .withTexture("Sampler0", texture)
                 .useLightmap()
                 .useOverlay()

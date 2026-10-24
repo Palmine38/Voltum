@@ -1,6 +1,6 @@
 # Voltum
 
-**Player heads, skulls, signs and banners rendered 4 to 17 times faster. Same look as vanilla.**
+**Player heads, skulls, signs, banners and armor stands rendered 4 to 40 times faster. Same look as vanilla.**
 
 Voltum is a client-side Fabric mod. Decorated builds, head walls, shops full of signs, hubs with hundreds of custom
 heads and banners stop dragging your FPS down. Nothing to install on the server, nothing changes on screen: every feature is checked against
@@ -18,6 +18,8 @@ vanilla screenshots.
 - **Skin lookup cache**, and heads of armor stands, mobs and displays grouped together.
 - **Signs, hanging signs and banners**: baked the same way, text and every pattern layer included. Baked banners keep
   waving exactly like vanilla, the waving is computed by the GPU. Hidden behind blocks, optionally hidden far away.
+- **Armor stands**: armor stands standing still are baked the same way, with their armor, held items and heads,
+  and rebuilt as soon as one moves or changes. The game stops handling them one by one (F3: `E: 0/512`). On 1.21.8 and older, entities are also drawn in far fewer calls.
 - **Faster translucent sort** (with shader packs): same order as vanilla, about ten times faster.
 
 Works for heads placed in the world, worn by mobs and armor stands, in item displays, item frames, hands and
@@ -43,14 +45,17 @@ In-game test, 854x480 window, RTX 4060 laptop, Minecraft 1.21.8:
 On Minecraft 26.3 the same walls go from 140 to 1414 FPS (signs), 176 to 1314 FPS (banners) and 160 to 1424 FPS
 (heads).
 
+512 armor stands in armor: 21 to 930 FPS (1.21.8), 126 to 1034 FPS (26.3); with Complementary Reimagined about 5
+times vanilla on every version.
+
 With a shader pack too (Complementary Reimagined, Iris, 26.3): 97 to 661 FPS (signs), 127 to 584 FPS (banners),
 107 to 671 FPS (heads). On 1.21.4 to 1.21.11 with shaders: about 3 to 7 times vanilla on signs and
 banners, 6 to 15 times on heads.
 
 ## Compatibility
 
-- **Sodium**, **Iris** (with and without shader packs: baked heads, signs and banners keep their shader ids and
-  their shadows),
+- **Sodium**, **Iris** (with and without shader packs: baked heads, signs, banners and armor stands keep their shader
+  ids, heads, signs and banners keep their shadows),
   **Entity Culling**, **ImmediatelyFast**: supported.
 - Minecraft **1.21.4 to 1.21.11** and **26.1 to 26.3**, Fabric Loader and Fabric API required.
 - Lots of item frames and map art too? Its sister mod **Fast ImageFrames** does the same for item frames and maps.

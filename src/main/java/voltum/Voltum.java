@@ -12,6 +12,7 @@ import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import voltum.bake.BakedBlocks;
+import voltum.bake.BakedEntities;
 import voltum.config.ConfigValues;
 import voltum.render.HeadRendering;
 
@@ -44,9 +45,11 @@ public class Voltum implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             HeadRendering.tick();
             BakedBlocks.INSTANCE.tick();
+            BakedEntities.INSTANCE.tick();
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> onRenderThread(client, () -> {
             BakedBlocks.INSTANCE.clear();
+            BakedEntities.INSTANCE.clear();
             HeadRendering.clear();
         }));
     }

@@ -21,11 +21,13 @@ public class VoltumConfigScreen extends Screen {
     private static final int[] DISTANCES = {8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128};
     private static final String[] OPTIONS = {"headsEnabled", "headAtlas", "headBatching", "headSkinCache", "headBake", "headDistanceCulling", "headDistance", "headOcclusion",
             "signsEnabled", "signBake", "signDistanceCulling", "signDistance", "signOcclusion",
-            "bannersEnabled", "bannerBake", "bannerWave", "bannerDistanceCulling", "bannerDistance", "bannerOcclusion"};
-    private static final String[] PAGES = {"heads", "signs", "banners"};
+            "bannersEnabled", "bannerBake", "bannerWave", "bannerDistanceCulling", "bannerDistance", "bannerOcclusion",
+            "entitiesEnabled", "entityBatching", "standBake"};
+    private static final String[] PAGES = {"heads", "signs", "banners", "entities"};
 
     private final Screen parent;
     private final ConfigValues values;
+    private Button apply;
     private HeaderAndFooterLayout layout;
     private int page;
 
@@ -71,7 +73,7 @@ public class VoltumConfigScreen extends Screen {
             rows.addChild(activeIf(new StepSlider("signDistance", DISTANCES), on && values.bool("signDistanceCulling")));
             rows.addChild(activeIf(toggle("signOcclusion", WIDTH), on));
             rows.addChild(activeIf(toggle("signBake", WIDTH), on));
-        } else {
+        } else if (page == 2) {
             boolean on = values.bool("bannersEnabled");
             rows.addChild(toggle("bannersEnabled", WIDTH * 2 + SPACING), 2);
             rows.addChild(activeIf(toggle("bannerDistanceCulling", WIDTH), on));
@@ -79,6 +81,11 @@ public class VoltumConfigScreen extends Screen {
             rows.addChild(activeIf(toggle("bannerOcclusion", WIDTH), on));
             rows.addChild(activeIf(toggle("bannerBake", WIDTH), on));
             rows.addChild(activeIf(toggle("bannerWave", WIDTH), on && values.bool("bannerBake")), 2);
+        } else {
+            boolean on = values.bool("entitiesEnabled");
+            rows.addChild(toggle("entitiesEnabled", WIDTH * 2 + SPACING), 2);
+            rows.addChild(activeIf(toggle("standBake", WIDTH), on));
+            rows.addChild(activeIf(toggle("entityBatching", WIDTH), on));
         }
         rows.addChild(button(Component.translatable(KEY + "resetAll"), KEY + "resetAll.tooltip", () -> {
             values.reset(OPTIONS);
@@ -88,7 +95,11 @@ public class VoltumConfigScreen extends Screen {
 
         LinearLayout footer = LinearLayout.horizontal().spacing(8);
         footer.addChild(Button.builder(CommonComponents.GUI_CANCEL, button -> close()).width(120).build());
-        footer.addChild(Button.builder(Component.translatable(KEY + "apply"), button -> values.apply()).width(120).build());
+        apply = footer.addChild(Button.builder(Component.translatable(KEY + "apply"), button -> {
+            values.apply();
+            button.active = false;
+        }).width(120).build());
+        apply.active = values.changed();
         footer.addChild(Button.builder(CommonComponents.GUI_DONE, button -> {
             values.apply();
             close();
@@ -97,6 +108,14 @@ public class VoltumConfigScreen extends Screen {
 
         layout.visitWidgets(this::addRenderableWidget);
         repositionElements();
+    }
+
+    @Override
+    public void tick() {
+        super.tick();
+        if (apply != null) {
+            apply.active = values.changed();
+        }
     }
 
     @Override

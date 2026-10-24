@@ -3,6 +3,7 @@ package voltum.render;
 import voltum.Voltum;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.lang.invoke.MethodHandle;
@@ -26,6 +27,16 @@ public final class IrisCompat {
     private static Field renderingLevel;
     private static MethodHandle beginBlockEntities;
     private static MethodHandle endBlockEntities;
+    private static MethodHandle beginEntities;
+    private static MethodHandle endEntities;
+    private static MethodHandle setCurrentEntity;
+    private static MethodHandle getCurrentEntity;
+    private static MethodHandle setCurrentItem;
+    private static MethodHandle getCurrentItem;
+    private static MethodHandle entityIds;
+    private static MethodHandle namespacedId;
+    private static final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap ENTITY_CODES = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+    private static final it.unimi.dsi.fastutil.longs.LongArrayList ENTITY_GROUPS = new it.unimi.dsi.fastutil.longs.LongArrayList();
     //#if MC < 1.21.11
     private static MethodHandle wrapExactlyOnce;
     private static Object blockEntityShard;
@@ -64,6 +75,19 @@ public final class IrisCompat {
                     endBlockEntities = lookup.unreflect(programs.getMethod("endBlockEntities"));
                 } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
                     beginBlockEntities = null;
+                }
+                try {
+                    Class<?> programs = Class.forName("net.irisshaders.iris.layer.GbufferPrograms");
+                    beginEntities = lookup.unreflect(programs.getMethod("beginEntities"));
+                    endEntities = lookup.unreflect(programs.getMethod("endEntities"));
+                    setCurrentEntity = lookup.unreflect(captured.getMethod("setCurrentEntity", int.class));
+                    getCurrentEntity = lookup.unreflect(captured.getMethod("getCurrentRenderedEntity"));
+                    setCurrentItem = lookup.unreflect(captured.getMethod("setCurrentRenderedItem", int.class));
+                    getCurrentItem = lookup.unreflect(captured.getMethod("getCurrentRenderedItem"));
+                    entityIds = lookup.unreflect(worldSettings.getMethod("getEntityIds"));
+                    namespacedId = lookup.unreflectConstructor(Class.forName("net.irisshaders.iris.shaderpack.materialmap.NamespacedId").getConstructor(String.class, String.class));
+                } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+                    beginEntities = null;
                 }
                 //#if MC >= 1.21.9
                 renderingBlockEntities = immediate.getField("isRenderingBEs");
@@ -143,6 +167,105 @@ public final class IrisCompat {
     public static void endBlockEntities() {
         try {
             endBlockEntities.invoke();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static boolean entityPhase() {
+        return available() && beginEntities != null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static int entityId(Identifier type) {
+        try {
+            Object ids = entityIds.invoke(settings);
+            if (ids == null) {
+                return -1;
+            }
+            return ((it.unimi.dsi.fastutil.objects.Object2IntFunction<Object>) ids).applyAsInt(namespacedId.invoke(type.getNamespace(), type.getPath()));
+        } catch (Throwable e) {
+            return -1;
+        }
+    }
+
+    public static int currentEntity() {
+        try {
+            return (int) getCurrentEntity.invoke(capturedState);
+        } catch (Throwable e) {
+            return -1;
+        }
+    }
+
+    public static void setEntity(int id) {
+        try {
+            setCurrentEntity.invoke(capturedState, id);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static int entityCode() {
+        int entity;
+        int item;
+        try {
+            entity = (int) getCurrentEntity.invoke(capturedState);
+            item = (int) getCurrentItem.invoke(capturedState);
+        } catch (Throwable e) {
+            return -2;
+        }
+        long key = (long) entity << 32 | item & 0xFFFFFFFFL;
+        int code = ENTITY_CODES.getOrDefault(key, 0);
+        if (code == 0) {
+            ENTITY_GROUPS.add(key);
+            code = -1 - ENTITY_GROUPS.size();
+            ENTITY_CODES.put(key, code);
+        }
+        return code;
+    }
+
+    public static void beginPhase(boolean entity) {
+        try {
+            if (entity) {
+                beginEntities.invoke();
+            } else if (beginBlockEntities != null) {
+                beginBlockEntities.invoke();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void endPhase(boolean entity) {
+        try {
+            if (entity) {
+                endEntities.invoke();
+            } else if (endBlockEntities != null) {
+                endBlockEntities.invoke();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void setIds(int code) {
+        if (code > -2) {
+            setBlockEntity(code);
+            return;
+        }
+        long key = ENTITY_GROUPS.getLong(-2 - code);
+        try {
+            setCurrentBlockEntity.invoke(capturedState, 0);
+            setCurrentEntity.invoke(capturedState, (int) (key >> 32));
+            setCurrentItem.invoke(capturedState, (int) key);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void resetIds(boolean entity) {
+        if (!entity) {
+            setBlockEntity(0);
+            return;
+        }
+        try {
+            setCurrentEntity.invoke(capturedState, -1);
+            setCurrentItem.invoke(capturedState, -1);
         } catch (Throwable ignored) {
         }
     }

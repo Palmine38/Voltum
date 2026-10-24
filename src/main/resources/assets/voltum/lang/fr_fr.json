@@ -49,5 +49,12 @@
   "voltum.config.bannerBake.tooltip": "Les bannières et toutes leurs couches de motifs sont enregistrées une fois par section de chunk puis redessinées d'un bloc au lieu d'être reconstruites couche par couche à chaque image. Reconstruit quand une bannière, un bloc ou la lumière change. Marche avec les shader packs d'Iris. Aucun changement visuel.",
   "voltum.config.bannerWave": "Bannières qui flottent",
   "voltum.config.bannerWave.tooltip": "Les bannières figées continuent de flotter au vent exactement comme en vanilla : seul le tissu est bougé à chaque image. NON : les bannières figées restent immobiles, un peu plus rapide.",
-  "voltum.midnightconfig.headsEnabled": "Têtes"
+  "voltum.midnightconfig.headsEnabled": "Têtes",
+  "voltum.config.page.entities": "Entités",
+  "voltum.config.entitiesEnabled": "Entités",
+  "voltum.config.entitiesEnabled.tooltip": "Interrupteur de tout ce qui touche aux entités (armor stands, mobs, leurs armures). Désactivé : les entités sont dessinées exactement comme en vanilla.",
+  "voltum.config.entityBatching": "Regrouper les entités",
+  "voltum.config.entityBatching.tooltip": "Les parties opaques des entités (corps, armures) sont dessinées ensemble, un appel par texture, au lieu d'un appel à chaque changement de texture entre deux entités (1.21.8 et avant ; les versions plus récentes le font déjà, Iris aussi). Les parties translucides gardent leur ordre. Aucun changement visuel.",
+  "voltum.config.standBake": "Armor stands figés",
+  "voltum.config.standBake.tooltip": "Les armor stands immobiles depuis une seconde sont enregistrés une fois par section de chunk, avec leur armure et leurs objets, et gardés sur le GPU au lieu d'être reconstruits à chaque image. Refaits dès que l'un bouge ou change (pose, objets, lumière). Ceux qui ont un nom visible, qui brûlent, qui brillent, qui viennent d'être frappés ou qui tiennent un objet animé (boussole, horloge) restent normaux. Pas encore avec les shader packs. Aucun changement visuel."
 }

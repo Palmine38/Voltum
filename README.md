@@ -1,6 +1,7 @@
 # Voltum
 
-Client-side Fabric mod that makes player heads, skulls, signs, hanging signs and banners much cheaper to render.
+Client-side Fabric mod that makes player heads, skulls, signs, hanging signs, banners and armor stands much cheaper
+to render.
 Nothing is needed on the server, and everything looks like vanilla: heads keep their skins, banners keep waving,
 shader packs see the same geometry. Every feature is
 checked by in-game tests that compare screenshots with and without the mod.
@@ -29,7 +30,7 @@ Put the jar matching your Minecraft version in `mods/`, next to Fabric API:
 
 ## Settings
 
-Mod Menu opens one screen with three tabs (heads, signs, banners), a switch for each and every setting explained in
+Mod Menu opens one screen with four tabs (heads, signs, banners, entities), a switch for each and every setting explained in
 its tooltip. Nothing is saved
 before Apply or Done; Cancel leaves the settings as they were.
 
@@ -66,6 +67,13 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
     position, so the section is uploaded again when the camera has moved far enough from the anchor for the fog to
     notice (0.3% of the fog length: half a block in open air, 1/64 of a block under blindness). Opaque layers are
     drawn right after the block entities, translucent ones where vanilla draws its own, far sections first.
+  - **No upload when the camera moves** (1.5.2, 1.21.6 and newer, without shader pack): the anchor above made every
+    baked section upload again each half block the camera moved, all of them at once at the edge of the render
+    distance where the fog is steep. With a crowd of armor stands that was 100 million vertices for half a minute
+    of flying, seen as stutters. Opaque layers are now stored relative to their chunk section and uploaded once;
+    they are drawn with a copy of the game's own vertex shader (patched when it is loaded, like the banner cloth)
+    that adds the section offset to the position before the fog distance. Only translucent layers still follow the
+    camera, for their sort, and are uploaded again once the camera has moved by a fifth of their distance.
   - **With Iris shader packs**: baked heads, signs and banners are recorded the way Iris draws block entities (its
     vertex format, its block entity id written in the vertices) and kept on the GPU too (1.4.0). Each block entity
     keeps its own id at draw time, inside the block entity phase of the shader pack, in the main pass and in the
@@ -81,7 +89,9 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
 - **Signs and banners**: the same baking, done by the game's own renderers into recorders, one chunk section at a
   time. For signs the text is recorded too (each letter is a quad, glowing text with an outline is drawn nine times),
   so the text layout is no longer redone every frame; the outline of colored glowing text, which vanilla only draws
-  within 16 blocks, is checked every frame and the section is rebuilt when it changes. Banners are baked with their
+  within 16 blocks, is checked every frame and the section is rebuilt when it changes. Mods that skip the text of
+  signs seen from behind (MoreCulling's sign text culling) are paused while a section is baked, so both sides keep
+  their text wherever the camera was (1.5.2). Banners are baked with their
   pole and every pattern layer; the cloth is recorded apart and keeps waving with the exact vanilla wind angle. From
   1.21.6 the cloth is turned on the GPU: it is uploaded once at angle 0 with the index of its banner, and the game's
   own entity vertex shader, patched when it is loaded (so a resource pack that changes it still applies), rotates
@@ -94,8 +104,32 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
 - **Faster translucent sort**: with shader packs, the game sorts translucent quads (sign text, banner patterns) by
   distance every frame with a comparator merge sort. Voltum uses a stable radix sort on the same keys, which gives exactly the same
   order, about ten times faster.
+- **Armor stands** (1.5.0): armor stands that have not moved for a second are baked per chunk section like signs.
+  Their stand, armor, armor trims, held items and worn heads are drawn once by the game's own renderers into
+  recorders, kept on the GPU and drawn from there every frame. Baked stands are taken out of the game's entity list
+  like the frames of Fast ImageFrames (F3 shows `E: 0/512` for 512 baked stands): the game no longer tests, extracts
+  and draws them one by one, Voltum draws each visible section once after the entities. Every stand is checked each tick (position, rotation, pose, flags,
+  equipment, light): a section is rebuilt as soon as one of its stands moves or changes. Stands with a visible name,
+  a leash, on fire, glowing, just hit or holding an animated item (compass, clock) are drawn the normal way, and so is
+  a section partly past the entity render distance. With Iris shader packs the stands are drawn in the entity phase
+  of the pack, each piece with the entity and item ids Iris gives it; in the shadow pass one stand per section is
+  kept and draws the shadow of the whole section (1.5.2: up to 1.21.8 that shadow is drawn right away, inside the
+  pack's entity shadow pass; it used to wait for the block entity shadows, which some packs skip, and was lost).
+- **Entity batching** (1.21.8 and older): the game draws an entity part as soon as the next part uses another
+  texture, so 512 armor stands in diamond and iron armor are about 2500 draw calls. Opaque parts of entities
+  (bodies, armor) are now kept per texture and drawn together at the end of the entities, as 1.21.9 and newer do;
+  translucent parts still end the batch first, so their order is unchanged.
 - **First appearance**: at most 128 skins are copied to the atlas per frame and a section is baked in a few
-  milliseconds, so a wall of 1000 new heads appears with a shorter freeze than in vanilla.
+  milliseconds, so a wall of 1000 new heads appears with a shorter freeze than in vanilla. Sections are baked for at
+  most 2 ms per frame (1.5.3), the rest waits for the next frames.
+- **Sections at the edge of the distance** (1.5.3): a chunk section whose heads, signs or banners were only partly
+  within the block entity distance (64 blocks, or the "hide far" distance) used to be drawn the normal way, block
+  entity by block entity. Around a player on a server most sections are in that case, and with "hide far" at 32
+  blocks almost all of them, so Voltum cost more than it saved. Such a section now stays baked: it is uploaded to
+  the GPU with only the block entities in range, and uploaded again when that set changes, from the recorded
+  vertices (nothing is drawn by the game again). With a shader pack, banners of such a section are copied each
+  frame. Hide behind blocks no longer starts over when a chunk section changes far from the camera (chunks
+  loading, farms), only within 5 sections.
 
 ## Measures
 
@@ -153,6 +187,25 @@ Same FPS when walking along the walls.
 Same view without any of them: 779 FPS (1.21.8), 1222 FPS (1.21.10), 1617 FPS (26.3). Walking along the walls gives
 the same numbers. 1.21.8: median of 2 rounds, the others: 1 round.
 
+Armor stands (1.5.0), a crowd of 512 stands seen from the side, in diamond and iron armor with a sword or a shield,
+then bare (1 round, 1.21.8: median of 2):
+
+| Version | vanilla | Voltum | bare: vanilla | bare: Voltum |
+|---|---|---|---|---|
+| 1.21.4 | 74 FPS | 2020 FPS | 381 FPS | 2241 FPS |
+| 1.21.5 | 32 FPS | 1398 FPS | 375 FPS | 1763 FPS |
+| 1.21.8 | 21 FPS | 930 FPS | 286 FPS | 1129 FPS |
+| 1.21.10 | 118 FPS | 936 FPS | 269 FPS | 1137 FPS |
+| 1.21.11 | 104 FPS | 832 FPS | 299 FPS | 1131 FPS |
+| 26.1 | 75 FPS | 997 FPS | 232 FPS | 1225 FPS |
+| 26.2 | 122 FPS | 1252 FPS | 291 FPS | 1624 FPS |
+| 26.3 | 126 FPS | 1034 FPS | 314 FPS | 1312 FPS |
+
+With Complementary Reimagined (Sodium, Iris), same crowd in armor: 74 to 359 FPS (1.21.4), 76 to 333 (1.21.5), 84 to
+384 (1.21.8), 92 to 422 (1.21.10), 67 to 333 (1.21.11), 68 to 437 (26.1), 62 to 417 (26.2), 75 to 500 (26.3); the
+same view without stands runs at 490 to 530 FPS.
+Invisible stands showing their name (holograms) are not changed.
+
 Signs and banners hidden behind blocks (1.21.8, median of 3 rounds):
 
 | Scene | vanilla | Voltum |
@@ -204,10 +257,15 @@ The in-game client gametest (`./gradlew runClientGameTest`, `[FH]` lines in the 
    without outline, near and past 16 blocks) and banners, with the game frozen by `/tick freeze`; then bakes the
    banners, steps 37 ticks without rebuilding them and compares with vanilla at the same time, which checks the
    wind;
-5. measures walls of 1056 heads, 1056 signs, 528 banners, 128 armor stands, 400 item displays, the first appearance of 1056 skins, the hide far
+5. compares screenshots of 512 armor stands in armor, bare and as holograms, from two sides, and checks that the
+   stands are baked;
+6. measures walls of 1056 heads, 1056 signs, 528 banners, 128 armor stands, 400 item displays, the first appearance of 1056 skins, the hide far
    heads setting, and (`FH_OCCLUSION_ONLY=1`) heads hidden behind a wall.
 
 `FH_GPU_BENCH=1` (walls of signs, banners and heads, still and walking: vanilla, 1.3.0 and the 1.2.0 path),
+`FH_STANDS_BENCH=1` (512 armor stands in armor, bare, and as holograms: screenshots, then vanilla against Voltum),
+`FH_MOVE_TESTS=1` (walks around a wall with glowing signs on one side and plain signs on the other, comparing each
+stop with vanilla, then flies around 512 armor stands and counts slow frames and GPU uploads; `FH_RENDER_DISTANCE`),
 `FH_CPU_BAKE=1` (forces the 1.2.0 path), `FH_OIT=1` (improved transparency on 26.3),
 `FH_BLOCKS_ONLY=1` (signs and banners only), `FH_BENCH_ONLY=1`, `FH_VISUAL_ONLY=1`, `FH_ROUNDS` and `FH_DIAG=1` narrow the run. `SHADER_PACK=<zip>` turns on that
 Iris shader pack (with Sodium and Iris in `EXTRA_MODS_DIR`).

@@ -49,5 +49,12 @@
   "voltum.config.bannerBake.tooltip": "Banners and all their pattern layers are recorded once per chunk section and replayed as a whole instead of being rebuilt layer by layer every frame. Rebuilt when a banner, a block or the light changes. Works with Iris shader packs. No visual change.",
   "voltum.config.bannerWave": "Waving Banners",
   "voltum.config.bannerWave.tooltip": "Baked banners keep waving in the wind exactly like vanilla: only the cloth is moved every frame. OFF: baked banners stand still, a bit faster.",
-  "voltum.midnightconfig.headsEnabled": "Heads"
+  "voltum.midnightconfig.headsEnabled": "Heads",
+  "voltum.config.page.entities": "Entities",
+  "voltum.config.entitiesEnabled": "Entities",
+  "voltum.config.entitiesEnabled.tooltip": "Switch for everything about entities (armor stands, mobs, their armor). Off: entities are drawn exactly like vanilla.",
+  "voltum.config.entityBatching": "Batch Entities",
+  "voltum.config.entityBatching.tooltip": "Opaque parts of entities (bodies, armor) are drawn together, one call per texture, instead of one call each time the texture changes between two entities (1.21.8 and older; newer versions already do it, Iris does it too). Translucent parts keep their order. No visual change.",
+  "voltum.config.standBake": "Baked Armor Stands",
+  "voltum.config.standBake.tooltip": "Armor stands that have not moved for a second are recorded once per chunk section, with their armor and held items, and kept on the GPU instead of being rebuilt every frame. Rebuilt as soon as one moves or changes (pose, items, light). Stands with a visible name, on fire, glowing, just hit or holding an animated item (compass, clock) stay normal. Not used with shader packs yet. No visual change."
 }

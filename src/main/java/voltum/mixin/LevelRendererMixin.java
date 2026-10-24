@@ -2,6 +2,8 @@ package voltum.mixin;
 
 import voltum.atlas.HeadAtlas;
 import voltum.bake.BakedBlocks;
+import voltum.bake.BakedEntities;
+import voltum.render.EntityBatching;
 import voltum.render.HeadCulling;
 import voltum.render.Occlusion;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -9,20 +11,37 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-//#if MC < 1.21.9
 import com.mojang.blaze3d.vertex.PoseStack;
+//#if MC >= 26.1
+import net.minecraft.client.renderer.state.level.LevelRenderState;
+//#elif MC >= 1.21.9
+import net.minecraft.client.renderer.state.LevelRenderState;
+//#endif
+//#if MC >= 1.21.9
+import net.minecraft.client.renderer.SubmitNodeCollector;
+//#endif
+//#if MC < 1.21.9
 import net.minecraft.client.Camera;
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.world.entity.Entity;
+
+import java.util.List;
 //#endif
 
 @Mixin(LevelRenderer.class)
 public class LevelRendererMixin {
 
     //#if MC < 26.2
+    //#if MC >= 26.1
+    @Inject(method = "extractLevel", at = @At("HEAD"))
+    //#else
     @Inject(method = "renderLevel", at = @At("HEAD"))
+    //#endif
     private void fh$beginFrame(CallbackInfo ci) {
         HeadAtlas.INSTANCE.beginFrame();
         BakedBlocks.INSTANCE.beginFrame();
+        BakedEntities.INSTANCE.beginFrame();
         Occlusion.beginFrame();
         HeadCulling.beginLevel();
     }
@@ -40,6 +59,7 @@ public class LevelRendererMixin {
     @Inject(method = "allChanged", at = @At("HEAD"))
     private void fh$allChanged(CallbackInfo ci) {
         BakedBlocks.INSTANCE.clear();
+        BakedEntities.INSTANCE.clear();
     }
     //#else
     @Inject(method = "render", at = @At("HEAD"))
@@ -54,6 +74,19 @@ public class LevelRendererMixin {
     //#endif
 
     //#if MC < 1.21.9
+    @Inject(method = "renderEntities", at = @At("HEAD"))
+    private void voltum$beginEntities(PoseStack poseStack, MultiBufferSource.BufferSource buffers, Camera camera, DeltaTracker deltaTracker, List<Entity> entities,
+                                      CallbackInfo ci) {
+        EntityBatching.begin(buffers);
+    }
+
+    @Inject(method = "renderEntities", at = @At("TAIL"))
+    private void voltum$endEntities(PoseStack poseStack, MultiBufferSource.BufferSource buffers, Camera camera, DeltaTracker deltaTracker, List<Entity> entities,
+                                    CallbackInfo ci) {
+        BakedEntities.INSTANCE.draw(poseStack, buffers);
+        EntityBatching.end();
+    }
+
     @Inject(method = "renderBlockEntities", at = @At("TAIL"))
     private void fh$flushHeads(PoseStack poseStack, MultiBufferSource.BufferSource buffers, MultiBufferSource.BufferSource crumbling, Camera camera, float partialTick, CallbackInfo ci) {
         BakedBlocks.INSTANCE.flush(false);
@@ -63,6 +96,11 @@ public class LevelRendererMixin {
     //#endif
 
     //#if MC >= 1.21.9
+    @Inject(method = "submitEntities", at = @At("TAIL"))
+    private void voltum$submitBakedEntities(PoseStack poseStack, LevelRenderState state, SubmitNodeCollector collector, CallbackInfo ci) {
+        BakedEntities.INSTANCE.draw(poseStack, collector);
+    }
+
     @Inject(method = "submitBlockEntities", at = @At("HEAD"))
     private void voltum$beginSubmit(CallbackInfo ci) {
         BakedBlocks.INSTANCE.beginSubmit();

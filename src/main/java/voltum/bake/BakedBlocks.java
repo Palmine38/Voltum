@@ -8,6 +8,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -35,6 +36,7 @@ import voltum.atlas.HeadAtlas;
 import voltum.render.Cameras;
 import voltum.render.HeadRendering;
 import voltum.render.IrisCompat;
+import voltum.render.MoreCullingCompat;
 import voltum.render.Occlusion;
 import voltum.render.Shaders;
 import voltum.render.VertexRecorder;
@@ -43,6 +45,31 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+//#if MC >= 1.21.9 && MC < 26.1
+import net.minecraft.client.renderer.entity.ItemRenderer;
+//#endif
+//#if MC >= 1.21.9
+import net.minecraft.client.renderer.item.ItemStackRenderState;
+import net.minecraft.world.item.ItemDisplayContext;
+//#endif
+//#if MC >= 26.1
+import com.mojang.blaze3d.vertex.QuadInstance;
+import com.mojang.math.MatrixUtil;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
+//#endif
+//#if MC >= 26.1 && MC < 26.3
+import com.mojang.blaze3d.vertex.SheetedDecalTextureGenerator;
+//#endif
+//#if MC >= 26.1 && MC < 26.2
+import net.minecraft.client.renderer.feature.ItemFeatureRenderer;
+//#endif
+//#if MC >= 26.2 && MC < 26.3
+import net.minecraft.client.renderer.rendertype.OutputTarget;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
+//#endif
+//#if MC >= 26.3
+import net.minecraft.client.resources.model.geometry.ItemQuads;
+//#endif
 import java.util.Set;
 import java.util.Locale;
 import java.util.Map;
@@ -94,6 +121,7 @@ public final class BakedBlocks {
     public static final BakedBlocks INSTANCE = new BakedBlocks();
 
     private static final int REBUILDS_PER_FRAME = 16;
+    private static final long REBUILD_NANOS = 2000000L;
     private static final int CHECK_INTERVAL = 4;
     private static final int RETRY_TICKS = 20;
     private static final int UNSTABLE_WINDOW = 40;
@@ -142,9 +170,12 @@ public final class BakedBlocks {
         Flag flag;
         int tag = -1;
         boolean shaders;
+        boolean entity;
         boolean baked;
         int replayedFrame = -1;
         Object replayedTarget;
+        int shadowFrame = -1;
+        Object shadowTrigger;
         boolean drawn;
         double minX;
         double minY;
@@ -153,6 +184,7 @@ public final class BakedBlocks {
         double maxY;
         double maxZ;
         double viewDistance;
+        boolean[] inRange = new boolean[0];
         int occlusionGeneration = -1;
         boolean occluded;
         int lastDirtyTick = -UNSTABLE_WINDOW;
@@ -177,7 +209,23 @@ public final class BakedBlocks {
             return group;
         }
 
+        private Reference2ObjectOpenHashMap<RenderType, IdRouter> routers;
+
         VertexConsumer recorder(RenderType type) {
+            if (entity && shaders) {
+                //#if MC < 1.21.9
+                type = IrisCompat.unwrap(type);
+                //#endif
+                if (routers == null) {
+                    routers = new Reference2ObjectOpenHashMap<>();
+                }
+                IdRouter router = routers.get(type);
+                if (router == null) {
+                    router = new IdRouter(this, type);
+                    routers.put(type, router);
+                }
+                return router;
+            }
             //#if MC < 1.21.9
             if (tag >= 0) {
                 type = IrisCompat.tag(type, tag++);
@@ -185,10 +233,29 @@ public final class BakedBlocks {
             //#endif
             if (flag != null) {
                 MovingLayer layer = recordingGroup.moving.computeIfAbsent(type, t -> new MovingLayer());
-                layer.mark(flag);
+                layer.mark(flag, members.size());
                 return layer.recorder;
             }
-            return recordingGroup.layers.computeIfAbsent(type, t -> new VertexRecorder());
+            VertexRecorder recorder = recordingGroup.layers.computeIfAbsent(type, t -> new VertexRecorder());
+            recorder.mark(members.size());
+            return recorder;
+        }
+
+        boolean[] inRange(Vec3 camera) {
+            int count = members.size();
+            if (inRange.length < count) {
+                inRange = new boolean[count];
+            }
+            double distance = kind.limit(viewDistance);
+            double limit = distance * distance;
+            for (int i = 0; i < count; i++) {
+                BlockPos pos = members.get(i).getBlockPos();
+                double dx = pos.getX() + 0.5 - camera.x;
+                double dy = pos.getY() + 0.5 - camera.y;
+                double dz = pos.getZ() + 0.5 - camera.z;
+                inRange[i] = dx * dx + dy * dy + dz * dz < limit;
+            }
+            return inRange;
         }
     }
 
@@ -205,27 +272,35 @@ public final class BakedBlocks {
     static final class MovingLayer {
         final VertexRecorder recorder = new VertexRecorder();
         final IntArrayList starts = new IntArrayList();
+        final IntArrayList members = new IntArrayList();
         final List<Flag> flags = new ArrayList<>();
         final List<Matrix4f> poses = new ArrayList<>();
         final List<Matrix3f> normals = new ArrayList<>();
 
-        void mark(Flag flag) {
+        void mark(Flag flag, int member) {
             if (flags.isEmpty() || flags.get(flags.size() - 1) != flag) {
                 starts.add(recorder.data.size());
+                members.add(member);
                 flags.add(flag);
                 poses.add(flag.pose);
                 normals.add(flag.normal);
             }
         }
 
-        void replay(VertexConsumer out, PoseStack.Pose pose, float ox, float oy, float oz, long gameTime, float partialTick) {
+        void replay(VertexConsumer out, PoseStack.Pose pose, float ox, float oy, float oz, long gameTime, float partialTick, boolean[] included) {
             if (recorder.data.isEmpty()) {
                 return;
             }
-            for (Flag flag : flags) {
-                flag.update(pose, ox, oy, oz, gameTime, partialTick);
+            for (int i = 0; i < flags.size(); i++) {
+                if (included == null || included[members.getInt(i)]) {
+                    flags.get(i).update(pose, ox, oy, oz, gameTime, partialTick);
+                }
             }
-            recorder.replay(out, starts, poses, normals);
+            if (included == null) {
+                recorder.replay(out, starts, poses, normals);
+            } else {
+                recorder.replay(out, starts, poses, normals, members, included);
+            }
         }
     }
 
@@ -267,6 +342,10 @@ public final class BakedBlocks {
 
     public static int gpuDraws() {
         return SectionMesh.lastDraws;
+    }
+
+    public static long[] gpuUploads() {
+        return new long[] {SectionMesh.builds, SectionMesh.uploads};
     }
 
     public boolean isRecording() {
@@ -428,9 +507,11 @@ public final class BakedBlocks {
         final Section section;
         final long gameTime;
         final float partialTick;
+        final boolean[] members;
 
-        BakedState(Section section, BlockEntity trigger, float partialTick) {
+        BakedState(Section section, BlockEntity trigger, float partialTick, boolean[] members) {
             this.section = section;
+            this.members = members;
             this.blockPos = trigger.getBlockPos();
             this.gameTime = trigger.getLevel().getGameTime();
             this.partialTick = partialTick;
@@ -448,13 +529,13 @@ public final class BakedBlocks {
                 return null;
             }
             section.replayedFrame = pass;
-            int range = range(section, Cameras.position());
-            section.drawn = range >= 0;
-            if (range > 0 && !occluded(section)) {
-                return new BakedState(section, blockEntity, partialTick);
+            Vec3 camera = Cameras.position();
+            int range = range(section, camera);
+            if (range != 0 && !occluded(section)) {
+                return new BakedState(section, blockEntity, partialTick, range > 0 ? null : section.inRange(camera).clone());
             }
         }
-        return section.drawn ? HIDDEN : null;
+        return HIDDEN;
     }
 
     public void submit(BakedState state, PoseStack poseStack, SubmitNodeCollector out) {
@@ -468,7 +549,8 @@ public final class BakedBlocks {
         float oz = section.originZ - trigger.getZ();
         long gameTime = state.gameTime;
         float partialTick = state.partialTick;
-        if ((submittingLevel || section.shaders && Shaders.shadowPass()) && SectionMesh.queue(section, poseStack.last(), ox, oy, oz, gameTime, partialTick)) {
+        boolean[] members = state.members;
+        if ((submittingLevel || section.shaders && Shaders.shadowPass()) && SectionMesh.queue(section, poseStack.last(), ox, oy, oz, gameTime, partialTick, members)) {
             return;
         }
         boolean iris = section.shaders && IrisCompat.available();
@@ -487,14 +569,14 @@ public final class BakedBlocks {
                     VertexRecorder recorder = layer.getValue();
                     if (!recorder.data.isEmpty()) {
                         OrderedSubmitNodeCollector target = ordered ? out.order(order++) : out;
-                        target.submitCustomGeometry(poseStack, layer.getKey(), (pose, consumer) -> replay(recorder, pose, consumer, ox, oy, oz));
+                        target.submitCustomGeometry(poseStack, layer.getKey(), (pose, consumer) -> replay(recorder, pose, consumer, ox, oy, oz, members));
                     }
                 }
                 for (Map.Entry<RenderType, MovingLayer> layer : group.moving.entrySet()) {
                     MovingLayer moving = layer.getValue();
                     if (!moving.recorder.data.isEmpty()) {
                         OrderedSubmitNodeCollector target = ordered ? out.order(order++) : out;
-                        target.submitCustomGeometry(poseStack, layer.getKey(), (pose, consumer) -> moving.replay(consumer, pose, ox, oy, oz, gameTime, partialTick));
+                        target.submitCustomGeometry(poseStack, layer.getKey(), (pose, consumer) -> moving.replay(consumer, pose, ox, oy, oz, gameTime, partialTick, members));
                     }
                 }
             }
@@ -519,26 +601,31 @@ public final class BakedBlocks {
             section.replayedTarget = buffers;
             Vec3 camera = Cameras.position();
             int range = range(section, camera);
-            section.drawn = range >= 0;
-            if (range > 0 && !occluded(section) && !((buffers == Minecraft.getInstance().renderBuffers().bufferSource() || section.shaders && Shaders.shadowPass())
-                    && queue(section, blockEntity, partialTick, poseStack.last()))) {
-                replay(section, blockEntity, partialTick, poseStack.last(), buffers);
+            if (range < 0 && !occluded(section)) {
+                boolean[] members = section.inRange(camera);
+                if (!((buffers == Minecraft.getInstance().renderBuffers().bufferSource() || section.shaders && Shaders.shadowPass())
+                        && queue(section, blockEntity, partialTick, poseStack.last(), members))) {
+                    replay(section, blockEntity, partialTick, poseStack.last(), buffers, members);
+                }
+            } else if (range > 0 && !occluded(section) && !((buffers == Minecraft.getInstance().renderBuffers().bufferSource() || section.shaders && Shaders.shadowPass())
+                    && queue(section, blockEntity, partialTick, poseStack.last(), null))) {
+                replay(section, blockEntity, partialTick, poseStack.last(), buffers, null);
             }
         }
-        return section.drawn;
+        return true;
     }
 
-    private static boolean queue(Section section, BlockEntity trigger, float partialTick, PoseStack.Pose pose) {
+    private static boolean queue(Section section, BlockEntity trigger, float partialTick, PoseStack.Pose pose, boolean[] members) {
         BlockPos pos = trigger.getBlockPos();
         return SectionMesh.queue(section, pose, section.originX - pos.getX(), section.originY - pos.getY(), section.originZ - pos.getZ(),
-                trigger.getLevel().getGameTime(), partialTick);
+                trigger.getLevel().getGameTime(), partialTick, members);
     }
 
     public void flush(boolean sorted) {
         SectionMesh.flush(sorted);
     }
 
-    private void replay(Section section, BlockEntity trigger, float partialTick, PoseStack.Pose pose, MultiBufferSource buffers) {
+    private void replay(Section section, BlockEntity trigger, float partialTick, PoseStack.Pose pose, MultiBufferSource buffers, boolean[] members) {
         BlockPos pos = trigger.getBlockPos();
         float ox = section.originX - pos.getX();
         float oy = section.originY - pos.getY();
@@ -554,13 +641,13 @@ public final class BakedBlocks {
             for (Map.Entry<RenderType, VertexRecorder> layer : group.layers.entrySet()) {
                 if (!layer.getValue().data.isEmpty()) {
                     RenderType type = iris ? IrisCompat.wrap(layer.getKey()) : layer.getKey();
-                    replay(layer.getValue(), pose, buffers.getBuffer(type), ox, oy, oz);
+                    replay(layer.getValue(), pose, buffers.getBuffer(type), ox, oy, oz, members);
                 }
             }
             for (Map.Entry<RenderType, MovingLayer> layer : group.moving.entrySet()) {
                 if (!layer.getValue().recorder.data.isEmpty()) {
                     RenderType type = iris ? IrisCompat.wrap(layer.getKey()) : layer.getKey();
-                    layer.getValue().replay(buffers.getBuffer(type), pose, ox, oy, oz, gameTime, partialTick);
+                    layer.getValue().replay(buffers.getBuffer(type), pose, ox, oy, oz, gameTime, partialTick, members);
                 }
             }
             if (grouped) {
@@ -573,9 +660,16 @@ public final class BakedBlocks {
     }
     //#endif
 
-    private static void replay(VertexRecorder recorder, PoseStack.Pose pose, VertexConsumer out, float ox, float oy, float oz) {
+    private static void replay(VertexRecorder recorder, PoseStack.Pose pose, VertexConsumer out, float ox, float oy, float oz, boolean[] members) {
         Matrix4f matrix = pose.pose();
-        if ((matrix.properties() & Matrix4fc.PROPERTY_TRANSLATION) != 0) {
+        boolean translation = (matrix.properties() & Matrix4fc.PROPERTY_TRANSLATION) != 0;
+        if (members != null) {
+            if (translation) {
+                recorder.replay(out, members, null, null, ox + matrix.m30(), oy + matrix.m31(), oz + matrix.m32());
+            } else {
+                recorder.replay(out, members, matrix, pose.normal(), ox, oy, oz);
+            }
+        } else if (translation) {
             recorder.replay(out, ox + matrix.m30(), oy + matrix.m31(), oz + matrix.m32());
         } else {
             recorder.replay(out, matrix, pose.normal(), ox, oy, oz);
@@ -654,6 +748,7 @@ public final class BakedBlocks {
             return;
         }
         int budget = REBUILDS_PER_FRAME;
+        long deadline = System.nanoTime() + REBUILD_NANOS;
         for (Kind kind : Kind.ALL) {
             LongLinkedOpenHashSet queue = pending[kind.ordinal()];
             if (queue.isEmpty()) {
@@ -672,6 +767,9 @@ public final class BakedBlocks {
                     map.put(key, section);
                 }
                 rebuild(section);
+                if (System.nanoTime() > deadline) {
+                    budget = 0;
+                }
             }
         }
     }
@@ -702,6 +800,7 @@ public final class BakedBlocks {
         //#endif
         int sectionY = SectionPos.y(section.key);
         double viewDistance = Double.MAX_VALUE;
+        boolean signTextCulling = section.kind == Kind.SIGN && MoreCullingCompat.pauseSignTextCulling();
         recording = true;
         try {
             for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
@@ -784,6 +883,9 @@ public final class BakedBlocks {
             memberFlag = null;
             section.flag = null;
             section.tag = -1;
+            if (signTextCulling) {
+                MoreCullingCompat.resumeSignTextCulling();
+            }
         }
         if (section.members.isEmpty()) {
             map.remove(section.key);
@@ -961,8 +1063,19 @@ public final class BakedBlocks {
     }
 
     //#if MC >= 1.21.9
-    private final SubmitNodeCollector collector = (SubmitNodeCollector) Proxy.newProxyInstance(BakedBlocks.class.getClassLoader(),
+    final SubmitNodeCollector collector = (SubmitNodeCollector) Proxy.newProxyInstance(BakedBlocks.class.getClassLoader(),
             new Class<?>[] {SubmitNodeCollector.class}, recordingHandler());
+
+    void record(Section section, Runnable action) {
+        recordingSection = section;
+        recording = true;
+        try {
+            action.run();
+        } finally {
+            recording = false;
+            recordingSection = null;
+        }
+    }
 
     private Section section() {
         Section section = recordingSection;
@@ -1005,6 +1118,33 @@ public final class BakedBlocks {
                     }
                     yield null;
                 }
+                //#if MC < 26.2
+                case "submitModelPart" -> {
+                    MultiBufferSource buffers = section()::recorder;
+                    RenderType type = (RenderType) args[2];
+                    TextureAtlasSprite sprite = (TextureAtlasSprite) args[5];
+                    //#if MC >= 26.1
+                    VertexConsumer consumer = (boolean) args[7] ? ItemFeatureRenderer.getFoilBuffer(buffers, type, (boolean) args[6], true) : buffers.getBuffer(type);
+                    //#else
+                    VertexConsumer consumer = (boolean) args[7] ? ItemRenderer.getFoilBuffer(buffers, type, (boolean) args[6], true) : buffers.getBuffer(type);
+                    //#endif
+                    if (sprite != null) {
+                        consumer = sprite.wrap(consumer);
+                    }
+                    ((ModelPart) args[0]).render((PoseStack) args[1], consumer, (int) args[3], (int) args[4], (int) args[8]);
+                    yield null;
+                }
+                //#endif
+                case "submitItem" -> {
+                    //#if MC >= 26.1
+                    recordItem(section(), ((PoseStack) args[0]).last(), (ItemDisplayContext) args[1], (int) args[2], (int) args[3], (int[]) args[5], args[6],
+                            (ItemStackRenderState.FoilType) args[7]);
+                    //#else
+                    ItemRenderer.renderItem((ItemDisplayContext) args[1], (PoseStack) args[0], section()::recorder, (int) args[2], (int) args[3], (int[]) args[5],
+                            (List) args[6], (RenderType) args[7], (ItemStackRenderState.FoilType) args[8]);
+                    //#endif
+                    yield null;
+                }
                 case "submitCustomGeometry" -> {
                     VertexConsumer recorder = section().recorder((RenderType) args[1]);
                     ((SubmitNodeCollector.CustomGeometryRenderer) args[2]).render(((PoseStack) args[0]).last(), recorder);
@@ -1022,6 +1162,78 @@ public final class BakedBlocks {
             };
         };
     }
+
+    //#if MC >= 26.1
+    @SuppressWarnings("unchecked")
+    private static void recordItem(Section section, PoseStack.Pose pose, ItemDisplayContext context, int light, int overlay, int[] tints, Object quadList,
+                                   ItemStackRenderState.FoilType foil) {
+        QuadInstance instance = new QuadInstance();
+        instance.setLightCoords(light);
+        instance.setOverlayCoords(overlay);
+        PoseStack.Pose decal = null;
+        if (foil == ItemStackRenderState.FoilType.SPECIAL) {
+            decal = pose.copy();
+            if (context == ItemDisplayContext.GUI) {
+                MatrixUtil.mulComponentWise(decal.pose(), 0.5F);
+            } else if (context.firstPerson()) {
+                MatrixUtil.mulComponentWise(decal.pose(), 0.75F);
+            }
+        }
+        //#if MC >= 26.3
+        for (BakedQuad quad : ((ItemQuads) quadList).all()) {
+            BakedQuad.MaterialInfo material = quad.materialInfo();
+            RenderType type = switch (foil) {
+                case NONE -> material.itemRenderType();
+                case STANDARD -> material.itemGlintRenderType();
+                case SPECIAL -> material.itemGlintSpecialRenderType();
+            };
+            instance.setColor(tint(tints, material));
+            if (foil == ItemStackRenderState.FoilType.SPECIAL) {
+                section.recorder(type).putBakedQuadWithGlint(pose, quad, instance, decal);
+            } else {
+                section.recorder(type).putBakedQuad(pose, quad, instance);
+            }
+        }
+        //#elif MC >= 26.2
+        List<BakedQuad> quads = (List<BakedQuad>) quadList;
+        for (BakedQuad quad : quads) {
+            BakedQuad.MaterialInfo material = quad.materialInfo();
+            instance.setColor(tint(tints, material));
+            section.recorder(material.itemRenderType()).putBakedQuad(pose, quad, instance);
+        }
+        if (foil != ItemStackRenderState.FoilType.NONE) {
+            for (BakedQuad quad : quads) {
+                RenderType type = quad.materialInfo().itemRenderType();
+                boolean translucent = Minecraft.getInstance().gameRenderer.gameRenderState().useShaderTransparency() && type.outputTarget() == OutputTarget.ITEM_ENTITY_TARGET;
+                VertexConsumer consumer = section.recorder(translucent ? RenderTypes.glintTranslucent() : RenderTypes.glint());
+                if (decal != null) {
+                    consumer = new SheetedDecalTextureGenerator(consumer, decal, 0.0078125F);
+                }
+                consumer.putBakedQuad(pose, quad, instance);
+            }
+        }
+        //#else
+        for (BakedQuad quad : (List<BakedQuad>) quadList) {
+            BakedQuad.MaterialInfo material = quad.materialInfo();
+            RenderType type = material.itemRenderType();
+            instance.setColor(tint(tints, material));
+            if (foil != ItemStackRenderState.FoilType.NONE) {
+                VertexConsumer consumer = section.recorder(ItemFeatureRenderer.getFoilRenderType(type, true));
+                if (decal != null) {
+                    consumer = new SheetedDecalTextureGenerator(consumer, decal, 0.0078125F);
+                }
+                consumer.putBakedQuad(pose, quad, instance);
+            }
+            section.recorder(type).putBakedQuad(pose, quad, instance);
+        }
+        //#endif
+    }
+
+    private static int tint(int[] tints, BakedQuad.MaterialInfo material) {
+        int layer = material.tintIndex();
+        return material.isTinted() && layer >= 0 && layer < tints.length ? tints[layer] : -1;
+    }
+    //#endif
 
     private static void recordText(Section section, Matrix4f pose, float x, float y, FormattedCharSequence text, boolean shadow, Font.DisplayMode mode,
                                    int light, int color, int background, int outline) {

@@ -9,6 +9,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.Arrays;
 import java.util.List;
 
 public final class VertexRecorder implements VertexConsumer {
@@ -17,8 +18,11 @@ public final class VertexRecorder implements VertexConsumer {
 
     private static long staging;
     private static int stagingSize;
+    private static float[] subset = new float[0];
 
     public final FloatArrayList data = new FloatArrayList();
+    private final IntArrayList memberStarts = new IntArrayList();
+    private final IntArrayList memberIds = new IntArrayList();
     private boolean normals;
     private int vertex = -STRIDE;
     private byte[] packed;
@@ -29,11 +33,25 @@ public final class VertexRecorder implements VertexConsumer {
 
     public void clear() {
         data.clear();
+        memberStarts.clear();
+        memberIds.clear();
         vertex = -STRIDE;
         packed = null;
         normalOffset = -1;
         periods = null;
         normals = false;
+    }
+
+    public void mark(int member) {
+        int last = memberIds.size() - 1;
+        if (last < 0 || memberIds.getInt(last) != member) {
+            if (last >= 0 && memberStarts.getInt(last) == data.size()) {
+                memberIds.set(last, member);
+            } else {
+                memberIds.add(member);
+                memberStarts.add(data.size());
+            }
+        }
     }
 
     @Override
@@ -185,6 +203,76 @@ public final class VertexRecorder implements VertexConsumer {
         }
         repeat(starts, size);
         flush(out, size);
+    }
+
+    public void replay(VertexConsumer out, boolean[] members, Matrix4f pose, Matrix3f normal, float ox, float oy, float oz) {
+        int total = data.size();
+        int runs = memberIds.size();
+        float[] a = data.elements();
+        int size = 0;
+        for (int r = 0; r < runs; r++) {
+            if (members[memberIds.getInt(r)]) {
+                int from = memberStarts.getInt(r);
+                int to = r + 1 < runs ? memberStarts.getInt(r + 1) : total;
+                size = gather(a, from, to, size);
+            }
+        }
+        if (size == 0) {
+            return;
+        }
+        if (pose != null) {
+            transformSubset(0, size, pose, normal, ox, oy, oz);
+            ox = oy = oz = 0.0F;
+        }
+        if (!normals || !SodiumPush.push(out, subset, size, STRIDE, ox, oy, oz)) {
+            writeEach(out, subset, size, ox, oy, oz);
+        }
+    }
+
+    public void replay(VertexConsumer out, IntArrayList starts, List<Matrix4f> poses, List<Matrix3f> normalMatrices, IntArrayList owners, boolean[] members) {
+        int total = data.size();
+        int parts = starts.size();
+        float[] a = data.elements();
+        int size = 0;
+        for (int p = 0; p < parts; p++) {
+            if (members[owners.getInt(p)]) {
+                int from = starts.getInt(p);
+                int to = p + 1 < parts ? starts.getInt(p + 1) : total;
+                int at = size;
+                size = gather(a, from, to, size);
+                transformSubset(at, size, poses.get(p), normalMatrices.get(p), 0.0F, 0.0F, 0.0F);
+            }
+        }
+        if (size == 0) {
+            return;
+        }
+        if (!normals || !SodiumPush.push(out, subset, size, STRIDE, 0.0F, 0.0F, 0.0F)) {
+            writeEach(out, subset, size, 0.0F, 0.0F, 0.0F);
+        }
+    }
+
+    private static int gather(float[] a, int from, int to, int size) {
+        int length = to - from;
+        if (size + length > subset.length) {
+            subset = Arrays.copyOf(subset, Math.max(size + length, subset.length * 2));
+        }
+        System.arraycopy(a, from, subset, size, length);
+        return size + length;
+    }
+
+    private static void transformSubset(int from, int to, Matrix4f pose, Matrix3f normal, float ox, float oy, float oz) {
+        float[] t = subset;
+        Vector3f v = new Vector3f();
+        for (int i = from; i < to; i += STRIDE) {
+            pose.transformPosition(v.set(t[i] + ox, t[i + 1] + oy, t[i + 2] + oz));
+            t[i] = v.x;
+            t[i + 1] = v.y;
+            t[i + 2] = v.z;
+            normal.transform(v.set(t[i + 8], t[i + 9], t[i + 10])).normalize();
+            t[i + 8] = v.x;
+            t[i + 9] = v.y;
+            t[i + 10] = v.z;
+        }
     }
 
     private void repeat(IntArrayList starts, int size) {

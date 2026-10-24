@@ -3,6 +3,10 @@ package voltum;
 import eu.midnightdust.lib.config.MidnightConfig;
 import voltum.atlas.HeadAtlas;
 import voltum.bake.BakedBlocks;
+import voltum.bake.BakedEntities;
+//#if MC < 1.21.9
+import voltum.render.EntityBatching;
+//#endif
 
 public class VoltumConfig extends MidnightConfig {
 
@@ -63,6 +67,15 @@ public class VoltumConfig extends MidnightConfig {
     @Entry
     public static boolean bannerOcclusion = true;
 
+    @Entry
+    public static boolean entitiesEnabled = true;
+
+    @Entry
+    public static boolean entityBatching = true;
+
+    @Entry
+    public static boolean standBake = true;
+
     public static boolean headCullingActive() {
         return headsEnabled && headDistanceCulling;
     }
@@ -84,6 +97,10 @@ public class VoltumConfig extends MidnightConfig {
     public static void onChanged() {
         HeadAtlas.INSTANCE.onConfigChanged();
         BakedBlocks.INSTANCE.clear();
+        BakedEntities.INSTANCE.clear();
+        //#if MC < 1.21.9
+        EntityBatching.clear();
+        //#endif
     }
 
 }

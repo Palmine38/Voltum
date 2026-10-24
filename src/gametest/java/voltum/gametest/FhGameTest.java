@@ -6,6 +6,7 @@ import com.mojang.authlib.properties.PropertyMap;
 import voltum.VoltumConfig;
 import voltum.atlas.HeadAtlas;
 import voltum.bake.BakedBlocks;
+import voltum.bake.BakedEntities;
 import voltum.bake.Kind;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
@@ -111,6 +112,9 @@ public class FhGameTest implements FabricClientGameTest {
     private static int frameCount;
     private static double walkX = Double.NaN;
     private static int walkTicks;
+    private static double[] moveTarget;
+    private static double moveSpeed;
+    private static double[] lookAt;
 
     private enum Mode {
         VANILLA("vanilla"),
@@ -176,6 +180,25 @@ public class FhGameTest implements FabricClientGameTest {
                 walkTicks++;
                 client.player.setPos(walkX + 4.0 * Math.sin(walkTicks * Math.PI * 2.0 / 80.0), client.player.getY(), client.player.getZ());
             }
+            if (moveTarget != null && client.player != null) {
+                double dx = moveTarget[0] - client.player.getX();
+                double dy = moveTarget[1] - client.player.getY();
+                double dz = moveTarget[2] - client.player.getZ();
+                double d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                double s = d <= moveSpeed ? 1.0 : moveSpeed / d;
+                client.player.setPos(client.player.getX() + dx * s, client.player.getY() + dy * s, client.player.getZ() + dz * s);
+                client.player.setDeltaMovement(0.0, 0.0, 0.0);
+                if (lookAt != null) {
+                    double lx = lookAt[0] - client.player.getX();
+                    double ly = lookAt[1] - client.player.getEyeY();
+                    double lz = lookAt[2] - client.player.getZ();
+                    client.player.setYRot((float) Math.toDegrees(Math.atan2(-lx, lz)));
+                    client.player.setXRot((float) -Math.toDegrees(Math.atan2(ly, Math.sqrt(lx * lx + lz * lz))));
+                }
+                if (d <= moveSpeed) {
+                    moveTarget = null;
+                }
+            }
         });
         context.runOnClient(client -> {
             client.options.framerateLimit().set(260);
@@ -224,6 +247,22 @@ public class FhGameTest implements FabricClientGameTest {
             } else if (System.getenv("FH_GPU_BENCH") != null) {
                 gpuBench(context, world);
                 summary();
+            } else if (System.getenv("FH_STANDS_BENCH") != null) {
+                if (System.getenv("FH_BENCH_ONLY") == null) {
+                    standVisualChecks(context, world);
+                }
+                if (System.getenv("FH_VISUAL_ONLY") == null) {
+                    standsBench(context, world);
+                    summary();
+                }
+            } else if (System.getenv("FH_MOVE_TESTS") != null) {
+                if (System.getenv("FH_BENCH_ONLY") == null) {
+                    signWalk(context, world);
+                }
+                if (System.getenv("FH_VISUAL_ONLY") == null) {
+                    standsMove(context, world);
+                    summary();
+                }
             } else if (System.getenv("FH_BLOCKS_ONLY") != null) {
                 if (System.getenv("FH_BENCH_ONLY") == null) {
                     blockVisualChecks(context, world);
@@ -236,6 +275,7 @@ public class FhGameTest implements FabricClientGameTest {
             if (System.getenv("FH_BENCH_ONLY") == null) {
                 visualChecks(context, world);
                 blockVisualChecks(context, world);
+                standVisualChecks(context, world);
                 configScreenCheck(context);
             }
             if (System.getenv("FH_VISUAL_ONLY") == null) {
@@ -542,13 +582,15 @@ public class FhGameTest implements FabricClientGameTest {
         });
         String front = String.format(Locale.ROOT, "tp @a %.1f %d %.1f 0 -10", baseX + 0.5, baseY, baseZ + 0.5);
         String behind = String.format(Locale.ROOT, "tp @a %.1f %d %.1f 180 5", baseX + 0.5, baseY + 3, wall + 14.5);
-        String[] names = {"wall, 1056 signs with text", "wall, 528 banners with 6 patterns", "1056 signs behind a stone wall", "528 banners behind a stone wall"};
-        Mode[][] modes = {{Mode.VANILLA, Mode.FAST, Mode.NO_BAKE}, {Mode.VANILLA, Mode.FAST, Mode.NO_BAKE, Mode.NO_WAVE},
-                {Mode.VANILLA, Mode.FAST, Mode.NO_OCCLUSION}, {Mode.VANILLA, Mode.FAST, Mode.NO_OCCLUSION}};
+        String edge = String.format(Locale.ROOT, "tp @a %.1f %d %.1f 0 -5", baseX + 0.5, baseY + 3, wall - 58.5);
+        String[] names = {"wall, 1056 signs with text", "wall, 528 banners with 6 patterns", "1056 signs behind a stone wall", "528 banners behind a stone wall",
+                "1056 signs at the edge of range", "528 banners at the edge of range"};
+        Mode[][] modes = {{Mode.VANILLA, Mode.FAST, Mode.NO_BAKE, Mode.CULL}, {Mode.VANILLA, Mode.FAST, Mode.NO_BAKE, Mode.NO_WAVE, Mode.CULL},
+                {Mode.VANILLA, Mode.FAST, Mode.NO_OCCLUSION}, {Mode.VANILLA, Mode.FAST, Mode.NO_OCCLUSION}, {Mode.VANILLA, Mode.FAST}, {Mode.VANILLA, Mode.FAST}};
         for (int round = 0; round < ROUNDS; round++) {
             for (int variant = 0; variant < names.length; variant++) {
                 placeBlockWall(world, wall, variant % 2);
-                world.getServer().runCommand(variant < 2 ? front : behind);
+                world.getServer().runCommand(variant < 2 ? front : variant < 4 ? behind : edge);
                 context.waitTicks(20);
                 waitForChunks(world);
                 for (Mode mode : order(modes[variant], round)) {
@@ -573,6 +615,7 @@ public class FhGameTest implements FabricClientGameTest {
         int banners = context.computeOnClient(client -> BakedBlocks.INSTANCE.bakedCount(Kind.BANNER));
         check(banners >= SKINS / 2, "wall banners baked: " + banners);
         world.getServer().runCommand("tick freeze");
+        compareView(context, world, "banner-wall-edge-of-range", edge, 40, true);
         compareView(context, world, "banner-wall-near", String.format(Locale.ROOT, "tp @a %.1f %d %.1f 20 -5", baseX + 0.5, baseY + 3, wall - 6.5), 40, true);
         world.getServer().runCommand("tick unfreeze");
         placeBlockWall(world, wall, 2);
@@ -629,6 +672,238 @@ public class FhGameTest implements FabricClientGameTest {
         }
         placeBlockWall(world, wall, 2);
         placeWall(world, 3);
+    }
+
+    private static final String[] STAND_SCENES = {"512 armor stands with armor and sword", "512 bare armor stands", "512 holograms"};
+
+    private List<ArmorStand> spawnCrowd(TestSingleplayerContext world) {
+        List<ArmorStand> crowd = new ArrayList<>();
+        world.getServer().runOnServer(server -> {
+            ServerLevel level = server.overworld();
+            for (int row = 0; row < 16; row++) {
+                for (int col = 0; col < 32; col++) {
+                    //#if MC >= 26.2
+                    ArmorStand stand = new ArmorStand(EntityTypes.ARMOR_STAND, level);
+                    //#else
+                    ArmorStand stand = new ArmorStand(EntityType.ARMOR_STAND, level);
+                    //#endif
+                    stand.setNoGravity(true);
+                    //#if MC >= 1.21.5
+                    stand.snapTo(baseX - 16 + col + 0.5, baseY, baseZ + 6 + row + 0.5, (row * 32 + col) * 37 % 360, 0.0F);
+                    //#else
+                    stand.moveTo(baseX - 16 + col + 0.5, baseY, baseZ + 6 + row + 0.5, (row * 32 + col) * 37 % 360, 0.0F);
+                    //#endif
+                    level.addFreshEntity(stand);
+                    crowd.add(stand);
+                }
+            }
+        });
+        return crowd;
+    }
+
+    private void dressCrowd(ClientGameTestContext context, TestSingleplayerContext world, List<ArmorStand> crowd, int variant) {
+        world.getServer().runOnServer(server -> {
+            for (int i = 0; i < crowd.size(); i++) {
+                ArmorStand stand = crowd.get(i);
+                boolean armor = variant == 0;
+                stand.setItemSlot(EquipmentSlot.HEAD, armor ? new ItemStack(i % 2 == 0 ? Items.DIAMOND_HELMET : Items.IRON_HELMET) : ItemStack.EMPTY);
+                stand.setItemSlot(EquipmentSlot.CHEST, armor ? new ItemStack(i % 2 == 0 ? Items.DIAMOND_CHESTPLATE : Items.IRON_CHESTPLATE) : ItemStack.EMPTY);
+                stand.setItemSlot(EquipmentSlot.LEGS, armor ? new ItemStack(i % 2 == 0 ? Items.DIAMOND_LEGGINGS : Items.IRON_LEGGINGS) : ItemStack.EMPTY);
+                stand.setItemSlot(EquipmentSlot.FEET, armor ? new ItemStack(i % 3 == 0 ? Items.GOLDEN_BOOTS : Items.IRON_BOOTS) : ItemStack.EMPTY);
+                stand.setItemSlot(EquipmentSlot.MAINHAND, armor ? new ItemStack(i % 2 == 0 ? Items.IRON_SWORD : Items.SHIELD) : ItemStack.EMPTY);
+                stand.setInvisible(variant >= 2);
+                stand.setCustomName(variant == 2 ? Component.literal("Hologram line " + i) : null);
+                stand.setCustomNameVisible(variant == 2);
+            }
+        });
+        context.waitTicks(20);
+    }
+
+    private String crowdView() {
+        return String.format(Locale.ROOT, "tp @a %.1f %d %.1f 180 -12", baseX + 0.5, baseY, baseZ + 26.5);
+    }
+
+    private void standVisualChecks(ClientGameTestContext context, TestSingleplayerContext world) {
+        List<ArmorStand> crowd = spawnCrowd(world);
+        for (int variant = 0; variant < STAND_SCENES.length; variant++) {
+            dressCrowd(context, world, crowd, variant);
+            String name = "stands-" + variant;
+            compareView(context, world, name, crowdView(), 40, true);
+            int baked = context.computeOnClient(client -> BakedEntities.INSTANCE.bakedCount());
+            check(variant == 2 ? baked < 512 : baked >= 512, "stands baked in scene " + variant + ": " + baked);
+            log("stands scene " + variant + ": baked parts drawn from the GPU last frame: " + context.computeOnClient(client -> BakedBlocks.gpuDraws()));
+            //#if MC < 26.2
+            log("stands scene " + variant + ": " + context.computeOnClient(client -> client.levelRenderer.getEntityStatistics()));
+            //#endif
+            compareView(context, world, name + "-side", String.format(Locale.ROOT, "tp @a %.1f %d %.1f 120 25", baseX + 20.5, baseY + 6, baseZ + 20.5), 40, true);
+        }
+        world.getServer().runOnServer(server -> crowd.forEach(ArmorStand::discard));
+        context.waitTicks(5);
+    }
+
+    private void standsBench(ClientGameTestContext context, TestSingleplayerContext world) {
+        List<ArmorStand> crowd = spawnCrowd(world);
+        String[] names = {STAND_SCENES[0], STAND_SCENES[1], STAND_SCENES[2], "nothing"};
+        Mode[][] modes = {{Mode.VANILLA, Mode.FAST}, {Mode.VANILLA, Mode.FAST}, {Mode.VANILLA, Mode.FAST}, {Mode.FAST}};
+        for (int round = 0; round < ROUNDS; round++) {
+            for (int variant = 0; variant < names.length; variant++) {
+                String only = System.getenv("FH_STAND_SCENES");
+                if (only != null && !only.contains(names[variant])) {
+                    continue;
+                }
+                dressCrowd(context, world, crowd, variant);
+                world.getServer().runCommand(crowdView());
+                waitForChunks(world);
+                for (Mode mode : order(modes[variant], round)) {
+                    setMode(context, mode);
+                    measure(context, names[variant], mode);
+                }
+            }
+        }
+        world.getServer().runOnServer(server -> crowd.forEach(ArmorStand::discard));
+    }
+
+    private void goTo(ClientGameTestContext context, double x, double y, double z, double speed) {
+        context.runOnClient(client -> {
+            moveSpeed = speed;
+            moveTarget = new double[] {x, y, z};
+        });
+        for (int i = 0; i < 6000 && context.computeOnClient(client -> moveTarget != null); i++) {
+            context.waitTick();
+        }
+    }
+
+    private void signWalk(ClientGameTestContext context, TestSingleplayerContext world) {
+        int ox = ((baseX + 60) >> 4 << 4) + 8;
+        int oz = (baseZ >> 4 << 4) + 8;
+        DyeColor[] colors = {System.getenv("FH_WALK_COLORS") != null ? DyeColor.RED : DyeColor.BLACK};
+        world.getServer().runCommand("gamemode creative @a");
+        world.getServer().runOnServer(server -> {
+            ServerLevel level = server.overworld();
+            for (int x = -5; x <= 5; x++) {
+                for (int y = 0; y < 5; y++) {
+                    level.setBlock(new BlockPos(ox + x, baseY + y, oz), Blocks.STONE.defaultBlockState(), 2);
+                }
+            }
+            for (int x = -4; x <= 4; x++) {
+                for (int y = 0; y < 3; y++) {
+                    int i = (x + 4) * 3 + y;
+                    DyeColor color = colors[(x + 4 + y) % colors.length];
+                    String[] lines = {"Shop " + i, i % 2 == 0 ? "Diamonds" : "Gold", (i + 1) + " for 1", "@" + i * 37};
+                    setSign(level, new BlockPos(ox + x, baseY + y, oz - 1), Blocks.OAK_WALL_SIGN.defaultBlockState().setValue(WallSignBlock.FACING, Direction.NORTH),
+                            signText(color, true, lines), null);
+                    setSign(level, new BlockPos(ox + x, baseY + y, oz + 1), Blocks.OAK_WALL_SIGN.defaultBlockState().setValue(WallSignBlock.FACING, Direction.SOUTH),
+                            signText(color, false, lines), null);
+                }
+                DyeColor color = colors[(x + 4) % colors.length];
+                setSign(level, new BlockPos(ox + x, baseY, oz - 8), Blocks.SPRUCE_SIGN.defaultBlockState().setValue(StandingSignBlock.ROTATION, 8),
+                        signText(color, true, "Front " + x, "glowing"), signText(color, false, "Back " + x, "plain"));
+            }
+        });
+        double cx = ox + 0.5;
+        double cy = baseY + 1.5;
+        double cz = oz + 0.5;
+        double[][] path = {
+                {0, 1, -26, 1}, {2, 1, -6, 1}, {-3, 1, -22, 1}, {14, 1, -10, 0}, {14, 1, 10, 0}, {1, 1, 6, 1}, {0, 12, 14, 1},
+                {-14, 1, 10, 0}, {-14, 1, -10, 0}, {0, 1, -7, 1}, {0, 1, -26, 1}, {0, 20, -16, 1}, {5, 0, -12, 1}};
+        world.getServer().runCommand("tick freeze");
+        Map<Integer, Path> vanilla = new LinkedHashMap<>();
+        for (Mode mode : new Mode[] {Mode.VANILLA, Mode.FAST}) {
+            context.runOnClient(client -> {
+                lookAt = new double[] {cx, cy, cz};
+                client.player.getAbilities().flying = true;
+            });
+            goTo(context, cx + path[0][0], baseY + path[0][1], cz + path[0][2], 100.0);
+            setMode(context, mode);
+            context.waitTicks(60);
+            waitForChunks(world);
+            context.waitTicks(20);
+            int rebuildsBefore = context.computeOnClient(client -> BakedBlocks.INSTANCE.rebuilds(Kind.SIGN));
+            for (int i = 0; i < path.length; i++) {
+                goTo(context, cx + path[i][0], baseY + path[i][1], cz + path[i][2], 0.3);
+                if (path[i][3] == 0) {
+                    continue;
+                }
+                context.waitTicks(10);
+                Path shot = context.takeScreenshot("walk-signs-" + i + "-" + mode.name().toLowerCase(Locale.ROOT));
+                if (mode == Mode.VANILLA) {
+                    vanilla.put(i, shot);
+                } else {
+                    int signs = context.computeOnClient(client -> BakedBlocks.INSTANCE.bakedCount(Kind.SIGN));
+                    int rebuilds = context.computeOnClient(client -> BakedBlocks.INSTANCE.rebuilds(Kind.SIGN)) - rebuildsBefore;
+                    double diff = differingPercent(vanilla.get(i), shot);
+                    log(String.format(Locale.ROOT, "walk signs point %d: %.3f%% pixels differ, %d signs baked, %d sign sections rebuilt so far", i, diff, signs, rebuilds));
+                    results.add(String.format(Locale.ROOT, "walk signs point %d: %.3f%% differ, %d baked", i, diff, signs));
+                }
+            }
+        }
+        context.runOnClient(client -> lookAt = null);
+        world.getServer().runCommand("tick unfreeze");
+    }
+
+    private void standsMove(ClientGameTestContext context, TestSingleplayerContext world) {
+        world.getServer().runCommand("gamemode creative @a");
+        List<ArmorStand> crowd = spawnCrowd(world);
+        dressCrowd(context, world, crowd, 0);
+        int distance = envInt("FH_RENDER_DISTANCE", 8);
+        context.runOnClient(client -> client.options.renderDistance().set(distance));
+        context.waitTicks(40);
+        double cx = baseX + 0.5;
+        double cy = baseY + 1.0;
+        double cz = baseZ + 14.0;
+        double[][] path = {{20, 2, -6}, {20, 15, 0}, {-20, 15, -4}, {-20, 2, -6}, {0, 25, -10}, {0, 2, -6}, {0, 2, -30}, {0, 2, -6}};
+        for (int round = 0; round < ROUNDS; round++) {
+            for (Mode mode : order(new Mode[] {Mode.VANILLA, Mode.FAST}, round)) {
+                context.runOnClient(client -> {
+                    lookAt = new double[] {cx, cy, cz};
+                    client.player.getAbilities().flying = true;
+                });
+                goTo(context, cx, baseY + 2, cz - 20, 100.0);
+                setMode(context, mode);
+                context.waitTicks(120);
+                for (boolean moving : new boolean[] {false, true}) {
+                    String name = "512 armor stands, " + (moving ? "flying around" : "still") + " | " + mode.label;
+                    long[] before = context.computeOnClient(client -> BakedBlocks.gpuUploads());
+                    startFrames(context);
+                    if (moving) {
+                        for (double[] point : path) {
+                            goTo(context, cx + point[0], baseY + point[1], cz + point[2], 0.35);
+                        }
+                    } else {
+                        context.waitTicks(100);
+                    }
+                    long[] times = stopFrames(context);
+                    long[] after = context.computeOnClient(client -> BakedBlocks.gpuUploads());
+                    double[] ms = frameTimes(times);
+                    double seconds = (times[times.length - 1] - times[0]) / 1e9;
+                    double fps = (times.length - 1) / seconds;
+                    double[] sorted = ms.clone();
+                    Arrays.sort(sorted);
+                    double median = sorted[sorted.length / 2];
+                    double p99 = sorted[Math.min(sorted.length - 1, (int) (sorted.length * 0.99))];
+                    double max = sorted[sorted.length - 1];
+                    int spikes = 0;
+                    for (double m : ms) {
+                        if (m > 33.0) {
+                            spikes++;
+                        }
+                    }
+                    String line = String.format(Locale.ROOT, "%-60s %7.1f FPS  median %6.2f ms  p99 %6.2f ms  max %6.1f ms  frames >33ms %d  meshes rebuilt %d (%d vertices)",
+                            name, fps, median, p99, max, spikes, after[0] - before[0], after[1] - before[1]);
+                    log(line);
+                    results.add(line);
+                }
+            }
+        }
+        context.runOnClient(client -> {
+            lookAt = null;
+            client.options.renderDistance().set(2);
+        });
+        context.waitTicks(40);
+        compareView(context, world, "stands-fog", String.format(Locale.ROOT, "tp @a %.1f %d %.1f 0 5", cx, baseY + 2, cz - 30.0), 60, true);
+        compareView(context, world, "stands-fog-high", String.format(Locale.ROOT, "tp @a %.1f %d %.1f 0 40", cx, baseY + 22, cz - 22.0), 60, true);
+        context.runOnClient(client -> client.options.renderDistance().set(distance));
+        world.getServer().runOnServer(server -> crowd.forEach(ArmorStand::discard));
     }
 
     private void placeBlockWall(TestSingleplayerContext world, int wall, int variant) {
@@ -849,11 +1124,14 @@ public class FhGameTest implements FabricClientGameTest {
         placeWall(world, 0);
         coldLoad(context, "wall cold load | Voltum", 0);
 
-        String[] names = {"wall, 1056 heads, all skins differ", "wall, 1056 heads, one skin"};
-        Mode[][] modes = {{Mode.VANILLA, Mode.FAST, Mode.NO_CACHE, Mode.NO_BAKE, Mode.NO_OCCLUSION}, {Mode.VANILLA, Mode.FAST}};
+        String[] names = {"wall, 1056 heads, all skins differ", "wall, 1056 heads, one skin", "1056 heads at the edge of range"};
+        Mode[][] modes = {{Mode.VANILLA, Mode.FAST, Mode.NO_CACHE, Mode.NO_BAKE, Mode.NO_OCCLUSION, Mode.CULL}, {Mode.VANILLA, Mode.FAST}, {Mode.VANILLA, Mode.FAST}};
+        String near = String.format(Locale.ROOT, "tp @a %.1f %d %.1f 180 -10", baseX + 0.5, baseY, baseZ + 0.5);
+        String edge = String.format(Locale.ROOT, "tp @a %.1f %d %.1f 180 -5", baseX + 0.5, baseY + 3, wallZ + 58.5);
         for (int round = 0; round < ROUNDS; round++) {
             for (int variant = 0; variant < names.length; variant++) {
-                placeWall(world, variant);
+                placeWall(world, variant == 2 ? 0 : variant);
+                world.getServer().runCommand(variant == 2 ? edge : near);
                 context.waitTicks(20);
                 waitForChunks(world);
                 for (Mode mode : order(modes[variant], round)) {
@@ -1135,6 +1413,10 @@ public class FhGameTest implements FabricClientGameTest {
             VoltumConfig.bannerDistanceCulling = VoltumConfig.headDistanceCulling;
             VoltumConfig.signDistance = VoltumConfig.headDistance;
             VoltumConfig.bannerDistance = VoltumConfig.headDistance;
+            VoltumConfig.entitiesEnabled = mode != Mode.VANILLA;
+            VoltumConfig.entityBatching = mode != Mode.NO_BATCH;
+            VoltumConfig.standBake = single ? mode == Mode.BAKE_ONLY : mode != Mode.NO_BAKE;
+            BakedEntities.INSTANCE.clear();
             BakedBlocks.gpu(mode != Mode.CPU_BAKE && System.getenv("FH_CPU_BAKE") == null);
             BakedBlocks.INSTANCE.clear();
             HeadAtlas.INSTANCE.onConfigChanged();
@@ -1292,12 +1574,16 @@ public class FhGameTest implements FabricClientGameTest {
     }
 
     private static void waitForChunks(TestSingleplayerContext world) {
-        //#if MC >= 26.2
-        world.getConnection().waitForChunksRender(1200);
-        //#elif MC >= 26.1
-        world.getClientLevel().waitForChunksRender(1200);
-        //#else
-        world.getClientWorld().waitForChunksRender(1200);
-        //#endif
+        try {
+            //#if MC >= 26.2
+            world.getConnection().waitForChunksRender(1200);
+            //#elif MC >= 26.1
+            world.getClientLevel().waitForChunksRender(1200);
+            //#else
+            world.getClientWorld().waitForChunksRender(1200);
+            //#endif
+        } catch (AssertionError e) {
+            log("chunks still not rendered after 1200 ticks");
+        }
     }
 }

@@ -1,7 +1,7 @@
 # Voltum
 
-Client-side Fabric mod that makes player heads, skulls, signs, hanging signs, banners and armor stands much cheaper
-to render.
+Client-side Fabric mod that makes player heads, skulls, signs, hanging signs, banners, armor stands, cushions, block
+displays and text displays much cheaper to render.
 Nothing is needed on the server, and everything looks like vanilla: heads keep their skins, banners keep waving,
 shader packs see the same geometry. Every feature is
 checked by in-game tests that compare screenshots with and without the mod.
@@ -33,6 +33,13 @@ Put the jar matching your Minecraft version in `mods/`, next to Fabric API:
 Mod Menu opens one screen with four tabs (heads, signs, banners, entities), a switch for each and every setting explained in
 its tooltip. Nothing is saved
 before Apply or Done; Cancel leaves the settings as they were.
+
+If a sign, banner or head looks wrong, look at it and type `/voltum debug` (client command, works on any server): the
+baked state of its chunk section (what was recorded for that block, how it was last drawn, the GPU buffers) is
+written to `logs/latest.log`, lines starting with `[Voltum debug]`. `/voltum debug reupload` sends the section to the
+GPU again from what was recorded, `/voltum debug rebake` records it again, `/voltum debug gpu off` (and `on`) draws
+baked blocks without the GPU path: which one fixes it tells where the problem is. Please attach that log to a bug
+report.
 
 ## Why heads are slow
 
@@ -90,8 +97,8 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
   time. For signs the text is recorded too (each letter is a quad, glowing text with an outline is drawn nine times),
   so the text layout is no longer redone every frame; the outline of colored glowing text, which vanilla only draws
   within 16 blocks, is checked every frame and the section is rebuilt when it changes. Mods that skip the text of
-  signs seen from behind (MoreCulling's sign text culling) are paused while a section is baked, so both sides keep
-  their text wherever the camera was (1.5.2). Banners are baked with their
+  signs seen from behind (the sign text culling of MoreCulling, 1.5.2, and of Optimized Block Entities, 1.6.1) are
+  paused while a section is baked, so both sides keep their text wherever the camera was. Banners are baked with their
   pole and every pattern layer; the cloth is recorded apart and keeps waving with the exact vanilla wind angle. From
   1.21.6 the cloth is turned on the GPU: it is uploaded once at angle 0 with the index of its banner, and the game's
   own entity vertex shader, patched when it is loaded (so a resource pack that changes it still applies), rotates
@@ -109,12 +116,39 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
   recorders, kept on the GPU and drawn from there every frame. Baked stands are taken out of the game's entity list
   like the frames of Fast ImageFrames (F3 shows `E: 0/512` for 512 baked stands): the game no longer tests, extracts
   and draws them one by one, Voltum draws each visible section once after the entities. Every stand is checked each tick (position, rotation, pose, flags,
-  equipment, light): a section is rebuilt as soon as one of its stands moves or changes. Stands with a visible name,
-  a leash, on fire, glowing, just hit or holding an animated item (compass, clock) are drawn the normal way, and so is
-  a section partly past the entity render distance. With Iris shader packs the stands are drawn in the entity phase
+  equipment, light): a section is rebuilt as soon as one of its stands moves or changes. Stands showing a name,
+  a leash, on fire, glowing, just hit or holding a compass or a clock are drawn the normal way. With
+  Iris shader packs the stands are drawn in the entity phase
   of the pack, each piece with the entity and item ids Iris gives it; in the shadow pass one stand per section is
   kept and draws the shadow of the whole section (1.5.2: up to 1.21.8 that shadow is drawn right away, inside the
   pack's entity shadow pass; it used to wait for the block entity shadows, which some packs skip, and was lost).
+- **Cushions** (1.6.0, Minecraft 26.3): cushions are baked per chunk section like armor stands, in all sixteen
+  colors, on full blocks and slabs, and stay baked while someone sits on them (the rider is drawn the normal way).
+  A section is rebuilt as soon as one of its cushions changes (color, light, placed, broken). A named cushion stays
+  baked until you look at it: while it is targeted it is drawn the normal way, with its name. Cushions showing their
+  name all the time, on fire or glowing are drawn the normal way. With Iris shader packs they keep the entity id
+  of the pack and cast their shadow like the stands.
+- **Block displays and text displays** (1.7.0): displays that have not changed for a second are baked per chunk
+  section like armor stands, with any transformation (translation, rotations, scale), brightness override, block
+  states drawn by special renderers (chests, skulls), text backgrounds, text shadows, alignment, line wrapping and text
+  opacity. Their box for frustum and hide behind blocks is the box of the vertices actually recorded, since a
+  transformation can move a display far from its position. A section is rebuilt as soon as one of its displays
+  moves or changes (block, text, colors, transformation, light, text background opacity setting). Displays that
+  face the camera (billboard other than fixed), that are being interpolated, glowing, riding an entity or casting a
+  shadow, text displays seen through walls and text with obfuscated characters are drawn the normal way. On 26.x,
+  Fabric API turns block models into meshes of its renderer API; those meshes are recorded too. With Iris shader
+  packs, block displays are baked with the same ids as vanilla Iris gives them, and text displays are drawn the
+  normal way.
+- **Baked entities at the edge of the distance and behind blocks** (1.6.0): a section of baked armor stands or
+  cushions partly past the entity render distance used to be handed back to the game. It now stays baked and only
+  the members that pass the game's own distance test are drawn (the GPU copy is redone when that set changes).
+  Cushions are drawn up to 48 blocks away (entity distance at 100%), so most cushion sections around a player are
+  in that case. Sections hidden behind solid blocks are skipped with the same test as heads (setting "Hide Baked
+  Entities Behind Blocks", on by default), with three quarters of a block of margin around armor stands for held
+  items. Armor stands with a hidden name are baked too now, until you look at one. The 0.4 ms per frame given to
+  the hide behind blocks test now counts only the time spent testing: it was counted from the start of the frame,
+  so tests made late in the frame (heads worn by entities, particles, baked entities) often found it used up and
+  were skipped.
 - **Entity batching** (1.21.8 and older): the game draws an entity part as soon as the next part uses another
   texture, so 512 armor stands in diamond and iron armor are about 2500 draw calls. Opaque parts of entities
   (bodies, armor) are now kept per texture and drawn together at the end of the entities, as 1.21.9 and newer do;
@@ -130,6 +164,71 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
   vertices (nothing is drawn by the game again). With a shader pack, banners of such a section are copied each
   frame. Hide behind blocks no longer starts over when a chunk section changes far from the camera (chunks
   loading, farms), only within 5 sections.
+- **Hide particles behind blocks** (1.5.6, on by default, Entities tab): particles completely hidden behind solid
+  blocks are not drawn, with the same safe test as heads (half a block of margin, very large particles always
+  drawn). Up to 1.21.8 the game did not even skip particles out of view. Thousands of particles behind a stone wall:
+  355 to 720 FPS on 1.21.8, 383 to 890 FPS on 26.3. Particles in plain view are never skipped.
+- **Less work for Sodium** (1.5.6): with Sodium, block entities baked by Voltum are left out of Sodium's own loop
+  over the block entities of each visible section (one per baked section is kept to draw it). Sodium used to look
+  at every one of them every frame before Voltum skipped it; on a server profile that loop was 11% of the render
+  thread. Works with Sodium 0.6 and 0.7, does nothing with other versions, and gives Sodium the full list back
+  while a block is being mined. Since 1.5.9 the filtered list is kept on the section's first block entity and only
+  rechecked when Voltum bakes or unbakes something, instead of a global table rebuilt for every section each time.
+- **Broken blocks vanish at once** (1.5.7): with Sodium, a head, sign or banner that was broken stayed on screen for
+  up to 4 ticks, because Sodium replaces the game's "block changed" calls and Voltum only noticed at its next check.
+  A baked section is now redone the moment one of its block entities is removed, and Voltum also follows Sodium's
+  block changes (hide behind blocks included, so opening a wall shows what is behind it right away).
+- **Hide behind blocks and light updates** (1.6.2): on a server the light around the player changes all the time,
+  and every light update made the hide behind blocks test start over, so it used its whole 0.4 ms every frame
+  (11.7% of the render thread in a profile taken on a server). Only block changes count now: light does not change
+  which blocks are solid. While walking, every step to a new block still means testing again, and a hidden baked
+  section used to test each of its heads, signs or banners one by one: since 1.6.3 the box of the whole section is
+  tested first. In a test walk around a wall of 1056 heads, the test time per frame went from 3.6 to 0.65 µs. New command
+  `/voltum debug occlusion` (run it twice) shows how much the test costs in your game.
+- **Redstone next to baked blocks** (1.7.1): a block change near baked heads, signs or banners (a lever, a repeater,
+  a door) used to rebuild their chunk section, so a clock next to a sign wall rebuilt it several times per second.
+  A block change now only marks the section, and at the next frame it is rebuilt only if one of its block entities
+  really changed (state, text, colors, light). A lever flipped 12 times next to 24 signs: 0 sections rebuilt; a
+  glowstone placed next to them still rebuilds them with the new light. Hide behind blocks starts over only when a
+  block turns solid or stops being solid. With "hide far" on, baked blocks past the distance are left to their
+  section instead of being tested one by one (with Sodium, each of them was tested every frame).
+- **Entities that keep changing** (1.7.1): a baked armor stand, cushion or display that changes again within 30
+  seconds of its last change waits longer before being baked again (1 second, then 2, 4, 8, up to 16), so a stand
+  moved by a farm or a display updated by a plugin no longer rebuilds its section over and over. An entity that
+  cannot be baked is not rechecked for 5 seconds. Armor stands holding enchanted items are baked now: only
+  compasses and clocks, which change every frame, keep a stand out. Light around baked entities is checked every 4
+  ticks instead of every tick.
+- **Cheaper change checks** (1.7.2): each tick, a quarter of the baked sections is checked for a block entity that
+  changed (state, text, colors, light). Reading the light of every member was the costly part; it is now read one
+  check in four (about every 0.8 s). A light change still rebuilds the section at the next frame, because the game
+  marks the section and a marked section is checked in full. 1056 baked signs: 29 to 15 µs per tick. Profiled on a
+  server while walking, Voltum's share of the render thread is about half of 1.6.3's (hide behind blocks included).
+- **Steadier frames when blocks are baked again** (1.7.3): a section used to be baked in a single frame (after a sign
+  is edited, a light changes, or glowing sign outlines switch on as you walk up), so a section of 176 signs could
+  take 5 ms of one frame. Baking is now spread over several frames, about 2 ms per frame at most, and this budget is
+  shared with baked entities (each had its own 2 ms before). While a section waits for its turn, its heads, signs
+  and banners are no longer checked again every frame. Re-uploading baked meshes to the GPU when the camera moves
+  (needed for fog and sorting) is limited to 1 ms per frame instead of a vertex count. Fewer objects are created each
+  frame (placement matrices, part sorting, quad sorting buffers), so garbage collections come less often. Wall of
+  1056 signs: longest baking time in a frame 5.1 to 3.9 ms for one section, 4.1 to 3.2 ms for the whole wall; 528
+  banners 2.6 to 2.0 ms, 1056 heads 2.3 to 2.0 ms. Average FPS unchanged.
+- **Works together with Fast ImageFrames** (1.7.4): with Fast ImageFrames 1.8.1 or later, the two mods share one
+  baking budget per frame (about 2 ms in total instead of 2 ms each), and item frames use Voltum's hide behind blocks
+  test and its cache instead of a second copy of it. Each mod still works alone.
+- **Faster hide behind blocks test** (1.7.5): the test walks the blocks between the camera and an object, slab by
+  slab, and computes the outline of each slab. That outline is now built from four values prepared once per test
+  axis, with two edges per slab instead of eight divisions. The result is the same for every box (checked on 33
+  million random cases), each test is about 1.7 times faster, and the test budget runs out less often while walking.
+  Fast ImageFrames 1.8.3 has the same change, so frames benefit with or without Voltum.
+- **GPU drawing kept on 1.21.11 and 26.1** (1.7.6): the textures of a batch of baked objects are now looked up
+  before its GPU pass opens. Looking them up inside the pass could load a texture used for the first time, the game
+  refused it ("Close the existing render pass before performing additional commands"), and every baked object fell
+  back to being copied each frame until the game was closed. Fast ImageFrames 1.8.6 has the same fix.
+- **Glass block displays under shaders on 1.21.11** (1.7.7): on 1.21.11 the game puts translucent blocks of block
+  displays (stained glass) in their own buffer and draws it at the very end of the main pass, after the deferred
+  passes of the shader pack. Voltum drew them earlier with the other translucent objects, so Complementary's ambient
+  occlusion saw them and darkened the ground around and under them (about 1% of the pixels of the test scene). They
+  are now drawn at the same point as the game's own. Other versions use a buffer drawn earlier and were not affected.
 
 ## Measures
 
@@ -206,6 +305,29 @@ With Complementary Reimagined (Sodium, Iris), same crowd in armor: 74 to 359 FPS
 same view without stands runs at 490 to 530 FPS.
 Invisible stands showing their name (holograms) are not changed.
 
+Cushions (1.6.0, Minecraft 26.3, median of 3 rounds), a 32 x 32 grid of cushions in every color, a quarter of them
+on slabs, seen from above:
+
+| Scene | vanilla | Voltum |
+|---|---|---|
+| 1024 cushions | 493 FPS | 716 FPS |
+| 1024 cushions, 256 armor stands sitting on them | 320 FPS | 375 FPS |
+| 1024 cushions behind a stone wall | 376 FPS | 1046 FPS (968 without hide behind blocks) |
+
+The same view without cushions runs at 898 FPS. With Complementary Reimagined (Sodium, Iris, median of 2): 241 to
+294 FPS (the view without cushions runs at 292), 147 to 214 FPS with the sitting stands, 192 to 306 FPS behind the
+wall.
+
+Block displays and text displays (1.7.0, median of 3 rounds), a 32 x 32 grid seen from above:
+
+| Scene | 26.3 vanilla | 26.3 Voltum | 1.21.8 vanilla | 1.21.8 Voltum |
+|---|---|---|---|---|
+| 1024 block displays | 218 FPS | 977 FPS | 129 FPS | 682 FPS |
+| 1024 text displays | 188 FPS | 939 FPS | 26 FPS | 649 FPS |
+| 1024 text displays behind a stone wall | 189 FPS | 1090 FPS | 25 FPS | 733 FPS |
+
+The same view without displays runs at 1452 FPS (26.3) and 883 FPS (1.21.8).
+
 Signs and banners hidden behind blocks (1.21.8, median of 3 rounds):
 
 | Scene | vanilla | Voltum |
@@ -256,19 +378,35 @@ The in-game client gametest (`./gradlew runClientGameTest`, `[FH]` lines in the 
 4. compares screenshots of signs (wall, standing, hanging, six woods, front and back text, glowing text with and
    without outline, near and past 16 blocks) and banners, with the game frozen by `/tick freeze`; then bakes the
    banners, steps 37 ticks without rebuilding them and compares with vanilla at the same time, which checks the
-   wind;
-5. compares screenshots of 512 armor stands in armor, bare and as holograms, from two sides, and checks that the
-   stands are baked;
+   wind; also after a resource reload, and after turning away, opening the creative inventory and turning back
+   (`FH_RELOAD_ONLY=1` runs only these two); then flips a lever 12 times next to the baked signs (no section may be
+   rebuilt), places a glowstone next to them (rebuilt with the new light, compared with vanilla) and checks that
+   baked signs past the hide far distance are left to their section (`FH_CHANGE_ONLY=1` runs only this part);
+5. compares screenshots of 512 armor stands in armor, bare, as holograms and with arms holding enchanted swords,
+   sea lanterns, clocks and shields, from two sides, and checks that the stands are baked (those holding a clock
+   stay out without rebuilding the others); on 26.3, 1024 cushions of every color on blocks and slabs, with armor stands sitting on them
+   and with hidden names, from above, from the side, close, at the edge of the entity distance, behind a wall,
+   while one named cushion is targeted (its name must show), after one is recolored and after one is broken;
+   1024 block displays (12 kinds of blocks, rotated, scaled, some full bright) and 1024 text displays (default,
+   colored and no background, shadow, left aligned, half opacity, three lines, gold text), from above, from the
+   side, close, at the edge of the entity distance, behind a wall, after a change, during and after a
+   transformation interpolation (left to vanilla, then baked again), with one text display seen through walls
+   (left to vanilla) and after one is removed; and block displays mixed with billboard text displays (left to
+   vanilla);
 6. measures walls of 1056 heads, 1056 signs, 528 banners, 128 armor stands, 400 item displays, the first appearance of 1056 skins, the hide far
    heads setting, and (`FH_OCCLUSION_ONLY=1`) heads hidden behind a wall.
 
 `FH_GPU_BENCH=1` (walls of signs, banners and heads, still and walking: vanilla, 1.3.0 and the 1.2.0 path),
 `FH_STANDS_BENCH=1` (512 armor stands in armor, bare, and as holograms: screenshots, then vanilla against Voltum),
+`FH_CUSHIONS_BENCH=1` (26.3, the cushion screenshots, then vanilla against Voltum; `FH_CUSHION_SCENES`),
+`FH_DISPLAYS_BENCH=1` (the display screenshots, then vanilla against Voltum; `FH_DISPLAY_SCENES`),
 `FH_MOVE_TESTS=1` (walks around a wall with glowing signs on one side and plain signs on the other, comparing each
 stop with vanilla, then flies around 512 armor stands and counts slow frames and GPU uploads; `FH_RENDER_DISTANCE`),
 `FH_CPU_BAKE=1` (forces the 1.2.0 path), `FH_OIT=1` (improved transparency on 26.3),
 `FH_BLOCKS_ONLY=1` (signs and banners only), `FH_BENCH_ONLY=1`, `FH_VISUAL_ONLY=1`, `FH_ROUNDS` and `FH_DIAG=1` narrow the run. `SHADER_PACK=<zip>` turns on that
-Iris shader pack (with Sodium and Iris in `EXTRA_MODS_DIR`).
+Iris shader pack (with Sodium and Iris in `EXTRA_MODS_DIR`), `SHADER_OPTIONS=<option=value;...>` sets its options. `EXTRA_CONFIG_DIR=<dir>` copies config files into the
+test game before it starts. A mod built with a newer Loom than the project's can be added with
+`JAVA_TOOL_OPTIONS=-Dfabric.addMods=<jar>`.
 
 ```bash
 JAVA25_HOME=/path/to/jdk-25 ./tools/run_tests_watchdog.sh test-results/run.txt 1.21.6-1.21.8

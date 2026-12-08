@@ -67,7 +67,10 @@ public final class EntityBatching {
         if (bytes == null) {
             if (BUFFERS.size() >= MAX_TYPES) {
                 flush();
-                return null;
+                for (ByteBufferBuilder old : BUFFERS.values()) {
+                    old.close();
+                }
+                BUFFERS.clear();
             }
             bytes = new ByteBufferBuilder(1 << 16);
             BUFFERS.put(type, bytes);

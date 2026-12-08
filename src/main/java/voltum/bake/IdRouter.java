@@ -18,7 +18,9 @@ final class IdRouter implements VertexConsumer {
 
     @Override
     public VertexConsumer addVertex(float x, float y, float z) {
-        target = section.group(IrisCompat.entityCode()).layers.computeIfAbsent(type, t -> new VertexRecorder());
+        VertexRecorder recorder = section.group(IrisCompat.entityCode()).layers.computeIfAbsent(type, t -> new VertexRecorder());
+        recorder.mark(section.memberCount());
+        target = recorder;
         target.addVertex(x, y, z);
         return this;
     }

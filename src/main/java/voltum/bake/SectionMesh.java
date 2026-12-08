@@ -3,6 +3,9 @@ package voltum.bake;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.rendertype.RenderType;
+//#if MC >= 1.21.11 && MC < 26.1
+import net.minecraft.client.renderer.Sheets;
+//#endif
 //#if MC >= 26.3
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -52,6 +55,7 @@ import com.mojang.blaze3d.vertex.VertexFormatElement;
 //#if MC < 26.2
 import com.mojang.blaze3d.vertex.VertexFormat.IndexType;
 //#endif
+import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.objects.Reference2FloatOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
@@ -78,6 +82,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.nio.ByteBuffer;
 import java.util.OptionalDouble;
@@ -116,6 +121,7 @@ final class SectionMesh {
     static boolean insideEntities;
 
     private static final int ANCHOR_BUDGET = 1 << 18;
+    private static final long ANCHOR_NANOS = 1000000L;
     private static final double SORT_SHIFT = 1.0;
     private static final double SORT_SHIFT_PER_BLOCK = 0.2;
     private static final int FLAGS_PER_TASK = 48;
@@ -140,6 +146,7 @@ final class SectionMesh {
     private static final List<Batch> SHADOW = new ArrayList<>();
     private static final List<Runnable> RETIRED = new ArrayList<>();
     private static int budget;
+    private static long anchorSpent;
     private static boolean broken;
 
     private final List<Part> parts = new ArrayList<>();
@@ -181,7 +188,30 @@ final class SectionMesh {
     }
     //#endif
 
-    private record Placement(Matrix4f pose, float distance) {
+    private static final class Placement {
+        final Matrix4f pose = new Matrix4f();
+        float distance;
+
+        Matrix4f pose() {
+            return pose;
+        }
+
+        float distance() {
+            return distance;
+        }
+    }
+
+    private static final Vector3f CENTER = new Vector3f();
+    private final Placement[] placements = new Placement[6];
+    private int usableKey = -1;
+    private boolean usableTypes;
+
+    private Placement placement(int index) {
+        Placement placement = placements[index];
+        if (placement == null) {
+            placement = placements[index] = new Placement();
+        }
+        return placement;
     }
 
     private static final class Batch {
@@ -224,7 +254,31 @@ final class SectionMesh {
         }
         //#if MC >= 26.3
         boolean oit = Minecraft.getInstance().gameRenderer.useImprovedTransparency();
+        int key = (Shaders.active() ? 1 : 0) | (oit ? 2 : 0);
+        //#else
+        int key = Shaders.active() ? 1 : 0;
         //#endif
+        SectionMesh mesh = section.mesh;
+        if (mesh != null && mesh.usableKey == key) {
+            return mesh.usableTypes;
+        }
+        //#if MC >= 26.3
+        boolean usable = types(section, oit);
+        //#else
+        boolean usable = types(section);
+        //#endif
+        if (mesh != null) {
+            mesh.usableKey = key;
+            mesh.usableTypes = usable;
+        }
+        return usable;
+    }
+
+    //#if MC >= 26.3
+    private static boolean types(BakedBlocks.Section section, boolean oit) {
+    //#else
+    private static boolean types(BakedBlocks.Section section) {
+    //#endif
         for (BakedBlocks.Group group : section.groups) {
             for (RenderType type : group.layers.keySet()) {
                 if (target(type) == null) {
@@ -264,32 +318,51 @@ final class SectionMesh {
         if (mesh == null) {
             mesh = section.mesh = new SectionMesh();
         }
-        if (shadow ? !mesh.built || !mesh.same(members, section.members.size()) : !mesh.anchor(section, ox + matrix.m30(), oy + matrix.m31(), oz + matrix.m32(), members)) {
+        if (shadow ? !mesh.built || !mesh.same(members, section.memberCount()) : !mesh.anchor(section, ox + matrix.m30(), oy + matrix.m31(), oz + matrix.m32(), members)) {
             return false;
         }
-        Matrix4f placed = new Matrix4f(matrix).translate((float) (mesh.anchorX - section.originX) + ox, (float) (mesh.anchorY - section.originY) + oy,
+        boolean cpuFlags = !mesh.animated && section.shaders;
+        if (cpuFlags) {
+            try {
+                mesh.moving(section, Cameras.position(), ox, oy, oz, gameTime, partialTick);
+            } catch (RuntimeException e) {
+                Voltum.LOGGER.warn("Could not keep baked banners on the GPU, they are copied each frame instead", e);
+                broken = true;
+                mesh.close();
+                return false;
+            }
+        }
+        int slot = shadow ? 3 : 0;
+        Placement shift = mesh.placement(slot);
+        shift.pose.set(matrix).translate((float) (mesh.anchorX - section.originX) + ox, (float) (mesh.anchorY - section.originY) + oy,
                 (float) (mesh.anchorZ - section.originZ) + oz);
-        Placement shift = new Placement(placed, matrix.transformPosition(new Vector3f(ox + 8.0F, oy + 8.0F, oz + 8.0F)).lengthSquared());
+        shift.distance = matrix.transformPosition(CENTER.set(ox + 8.0F, oy + 8.0F, oz + 8.0F)).lengthSquared();
         Placement fixed = null;
         for (Part part : mesh.parts) {
             Batch batch = batch(part.type, 0, section.entity);
             batch.parts.add(part);
             if (part.fixed) {
                 if (fixed == null) {
-                    fixed = new Placement(new Matrix4f(matrix).translate(ox, oy, oz), shift.distance());
+                    fixed = mesh.placement(slot + 1);
+                    fixed.pose.set(matrix).translate(ox, oy, oz);
+                    fixed.distance = shift.distance;
                 }
                 batch.shifts.add(fixed);
             } else {
                 batch.shifts.add(shift);
             }
         }
-        if (!mesh.animated && section.shaders) {
+        if (cpuFlags) {
             Vec3 camera = Cameras.position();
-            mesh.moving(section, camera, ox, oy, oz, gameTime, partialTick);
-            Matrix4f moved = shadow ? new Matrix4f(matrix).translate((float) (camera.x - section.originX + ox), (float) (camera.y - section.originY + oy),
-                    (float) (camera.z - section.originZ + oz)) : new Matrix4f();
+            Placement still = mesh.placement(slot + 2);
+            Matrix4f moved = still.pose;
+            if (shadow) {
+                moved.set(matrix).translate((float) (camera.x - section.originX + ox), (float) (camera.y - section.originY + oy), (float) (camera.z - section.originZ + oz));
+            } else {
+                moved.identity();
+            }
             moved.translate((float) (mesh.movingX - camera.x), (float) (mesh.movingY - camera.y), (float) (mesh.movingZ - camera.z));
-            Placement still = new Placement(moved, shift.distance());
+            still.distance = shift.distance;
             for (Part part : mesh.movingParts) {
                 Batch batch = batch(part.type);
                 batch.parts.add(part);
@@ -315,7 +388,6 @@ final class SectionMesh {
         return true;
     }
 
-
     private static boolean moving(BakedBlocks.Section section) {
         for (BakedBlocks.Group group : section.groups) {
             if (!group.moving.isEmpty()) {
@@ -323,6 +395,26 @@ final class SectionMesh {
             }
         }
         return false;
+    }
+
+    String describe(BakedBlocks.Section section) {
+        Vec3 camera = Cameras.position();
+        StringBuilder out = new StringBuilder();
+        out.append("GPU mesh built ").append(built).append(", broken ").append(broken).append(", camera layers ").append(this.camera)
+                .append(String.format(Locale.ROOT, ", anchor - camera %.2f %.2f %.2f", anchorX - camera.x, anchorY - camera.y, anchorZ - camera.z))
+                .append(", mask ").append(members == null ? "none" : Arrays.toString(Arrays.copyOf(members, section.memberCount())));
+        for (Part part : parts) {
+            out.append("\n  part ").append(part.type).append(", fixed ").append(part.fixed);
+            //#if MC >= 1.21.6
+            out.append(", pipeline ").append(part.pipeline == null ? "base" : part.pipeline.toString()).append(", ").append(part.indexCount).append(" indices, vertices ")
+                    .append(part.vertices.size()).append(part.vertices.isClosed() ? " CLOSED" : "").append(" bytes, indices ")
+                    .append(part.indices == null ? "sequential" : part.indices.size() + (part.indices.isClosed() ? " CLOSED" : "") + " bytes");
+            //#elif MC >= 1.21.5
+            out.append(", ").append(part.indexCount).append(" indices").append(part.vertices.isClosed() ? ", vertices CLOSED" : "")
+                    .append(part.indices != null && part.indices.isClosed() ? ", indices CLOSED" : "");
+            //#endif
+        }
+        return out.toString();
     }
 
     private boolean same(boolean[] mask, int count) {
@@ -414,8 +506,12 @@ final class SectionMesh {
                     });
                 }
             }
-            for (Future<Void> task : ForkJoinPool.commonPool().invokeAll(tasks)) {
-                task.get();
+            if (tasks.size() == 1) {
+                tasks.get(0).call();
+            } else {
+                for (Future<Void> task : ForkJoinPool.commonPool().invokeAll(tasks)) {
+                    task.get();
+                }
             }
             for (int i = 0; i < data.length; i++) {
                 Template template = templates.get(i);
@@ -434,6 +530,10 @@ final class SectionMesh {
             throw new IllegalStateException(e);
         } catch (ExecutionException e) {
             throw new IllegalStateException(e.getCause());
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
         } finally {
             for (ByteBuffer buffer : data) {
                 if (buffer != null) {
@@ -623,8 +723,8 @@ final class SectionMesh {
         }
         //#endif
         boolean all = !built;
-        if (built && !same(mask, section.members.size())) {
-            if (budget <= 0) {
+        if (built && !same(mask, section.memberCount())) {
+            if (outOfBudget()) {
                 return false;
             }
             all = true;
@@ -636,16 +736,18 @@ final class SectionMesh {
             double sy = anchorY - section.originY + y;
             double sz = anchorZ - section.originZ + z;
             double shift = fogged ? FogRange.shift(far(section, x, y, z)) : Math.max(SORT_SHIFT, SORT_SHIFT_PER_BLOCK * near(section, x, y, z));
-            if (sx * sx + sy * sy + sz * sz <= shift * shift || budget <= 0) {
+            if (sx * sx + sy * sy + sz * sz <= shift * shift || outOfBudget()) {
                 return true;
             }
         }
         double ax = section.originX - (double) x;
         double ay = section.originY - (double) y;
         double az = section.originZ - (double) z;
+        long start = System.nanoTime();
         try {
-            members = mask == null ? null : Arrays.copyOf(mask, section.members.size());
+            members = mask == null ? null : Arrays.copyOf(mask, section.memberCount());
             build(section, ax, ay, az, all);
+            anchorSpent += System.nanoTime() - start;
         } catch (RuntimeException e) {
             Voltum.LOGGER.warn("Could not keep baked blocks on the GPU, they are copied each frame instead", e);
             broken = true;
@@ -653,6 +755,10 @@ final class SectionMesh {
             return false;
         }
         return true;
+    }
+
+    private static boolean outOfBudget() {
+        return budget <= 0 || anchorSpent > ANCHOR_NANOS;
     }
 
     private static double far(BakedBlocks.Section section, float x, float y, float z) {
@@ -964,6 +1070,7 @@ final class SectionMesh {
         parts.clear();
         built = false;
         animated = false;
+        usableKey = -1;
     }
 
     private void closeCamera() {
@@ -1076,6 +1183,7 @@ final class SectionMesh {
         lastDraws = draws;
         draws = 0;
         budget = ANCHOR_BUDGET;
+        anchorSpent = 0L;
         for (Batch batch : MAIN) {
             reset(batch);
         }
@@ -1259,12 +1367,20 @@ final class SectionMesh {
     }
     //#else
     static void flush(boolean sorted) {
+        flush(sorted, false);
+    }
+
+    static void flushLate() {
+        flush(true, true);
+    }
+
+    private static void flush(boolean sorted, boolean late) {
         if (order().isEmpty()) {
             return;
         }
         try {
             for (Batch batch : order()) {
-                if (!broken && translucent(batch.type) == sorted) {
+                if (!broken && translucent(batch.type) == sorted && late(batch.type) == late) {
                     draw(batch);
                 }
             }
@@ -1273,7 +1389,7 @@ final class SectionMesh {
             broken = true;
         } finally {
             order().removeIf(batch -> {
-                if (broken || translucent(batch.type) == sorted) {
+                if (broken || translucent(batch.type) == sorted && late(batch.type) == late) {
                     reset(batch);
                     return true;
                 }
@@ -1308,21 +1424,24 @@ final class SectionMesh {
 
     private static void sortBackToFront(Batch batch) {
         int size = batch.parts.size();
-        Integer[] order = new Integer[size];
+        int[] order = new int[size];
+        float[] distances = new float[size];
+        boolean sorted = true;
         for (int i = 0; i < size; i++) {
             order[i] = i;
+            distances[i] = batch.shifts.get(i).distance();
+            sorted &= i == 0 || distances[i] <= distances[i - 1];
         }
-        Arrays.sort(order, (a, b) -> Float.compare(batch.shifts.get(b).distance(), batch.shifts.get(a).distance()));
-        List<Part> parts = new ArrayList<>(size);
-        List<Placement> shifts = new ArrayList<>(size);
-        for (Integer i : order) {
-            parts.add(batch.parts.get(i));
-            shifts.add(batch.shifts.get(i));
+        if (sorted) {
+            return;
         }
-        batch.parts.clear();
-        batch.parts.addAll(parts);
-        batch.shifts.clear();
-        batch.shifts.addAll(shifts);
+        IntArrays.mergeSort(order, (a, b) -> Float.compare(distances[b], distances[a]));
+        Part[] parts = batch.parts.toArray(new Part[0]);
+        Placement[] shifts = batch.shifts.toArray(new Placement[0]);
+        for (int i = 0; i < size; i++) {
+            batch.parts.set(i, parts[order[i]]);
+            batch.shifts.set(i, shifts[order[i]]);
+        }
     }
 
     //#if MC < 1.21.6
@@ -1512,6 +1631,9 @@ final class SectionMesh {
             RenderTarget target = output(type);
             ScissorState scissor = RenderSystem.getScissorStateForRenderTypeDraws();
             //#endif
+            //#if MC >= 1.21.11 && MC < 26.2
+            Map<String, RenderSetup.TextureAndSampler> bound = type.state.getTextures();
+            //#endif
             GpuTextureView color = RenderSystem.outputColorTextureOverride != null ? RenderSystem.outputColorTextureOverride : target.getColorTextureView();
             GpuTextureView depth = target.useDepth
                     ? (RenderSystem.outputDepthTextureOverride != null ? RenderSystem.outputDepthTextureOverride : target.getDepthTextureView())
@@ -1527,7 +1649,7 @@ final class SectionMesh {
                     pass.bindTexture(texture.name(), texture.textureView(), texture.sampler());
                 }
                 //#elif MC >= 1.21.11
-                for (Map.Entry<String, RenderSetup.TextureAndSampler> texture : type.state.getTextures().entrySet()) {
+                for (Map.Entry<String, RenderSetup.TextureAndSampler> texture : bound.entrySet()) {
                     pass.bindTexture(texture.getKey(), texture.getValue().textureView(), texture.getValue().sampler());
                 }
                 //#else
@@ -1627,6 +1749,14 @@ final class SectionMesh {
         return IrisCompat.available() && IrisCompat.wrapping();
         //#else
         return IrisCompat.available() && IrisCompat.blockEntityPhase();
+        //#endif
+    }
+
+    private static boolean late(RenderType type) {
+        //#if MC >= 1.21.11 && MC < 26.1
+        return type == Sheets.translucentBlockItemSheet() && !Shaders.shadowPass();
+        //#else
+        return false;
         //#endif
     }
 

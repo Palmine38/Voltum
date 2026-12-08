@@ -43,7 +43,8 @@ public class BlockEntityRenderDispatcherMixin {
     //#else
     @Inject(method = "render", at = @At("HEAD"), cancellable = true)
     private <E extends BlockEntity> void voltum$baked(E blockEntity, float partialTick, PoseStack poseStack, MultiBufferSource buffers, CallbackInfo ci) {
-        if (BlockCulling.cull(blockEntity) || BakedBlocks.INSTANCE.render(blockEntity, partialTick, poseStack, buffers)) {
+        if (BakedBlocks.INSTANCE.replayed(blockEntity, buffers) || blockEntity.isRemoved() || BlockCulling.cull(blockEntity)
+                || BakedBlocks.INSTANCE.render(blockEntity, partialTick, poseStack, buffers)) {
             ci.cancel();
         }
     }
@@ -52,7 +53,7 @@ public class BlockEntityRenderDispatcherMixin {
     //#if MC >= 1.21.9
     @SuppressWarnings("unchecked")
     private static <S extends BlockEntityRenderState> void fh$extract(BlockEntity blockEntity, float partialTick, Object crumbling, CallbackInfoReturnable<S> cir) {
-        if (BlockCulling.cull(blockEntity)) {
+        if (crumbling == null && BakedBlocks.INSTANCE.replayed(blockEntity) || blockEntity.isRemoved() || BlockCulling.cull(blockEntity)) {
             cir.setReturnValue(null);
             return;
         }

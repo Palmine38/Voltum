@@ -36,6 +36,7 @@ public enum Kind {
     public static final Kind[] ALL = values();
 
     private static final Optional<Boolean> FOUND = Optional.of(Boolean.TRUE);
+    private static final double[] BOX = new double[6];
 
     public static Kind of(BlockEntity blockEntity) {
         if (blockEntity instanceof SkullBlockEntity) {
@@ -95,22 +96,41 @@ public enum Kind {
     }
 
     public boolean occluded(BlockEntity blockEntity) {
-        BlockPos pos = blockEntity.getBlockPos();
+        double[] box = BOX;
+        return box(blockEntity, box) && Occlusion.blockHidden(blockEntity.getBlockPos(), box[0], box[1], box[2], box[3], box[4], box[5]);
+    }
+
+    public boolean box(BlockEntity blockEntity, double[] box) {
         BlockState state = blockEntity.getBlockState();
-        return switch (this) {
+        double margin = 0.0;
+        double minY = 0.0;
+        double maxY = 1.0;
+        switch (this) {
             case HEAD -> {
-                if (state.getBlock() instanceof AbstractSkullBlock skull) {
-                    SkullBlock.Type type = skull.getType();
-                    double margin = type == SkullBlock.Types.DRAGON ? 1.0 : type == SkullBlock.Types.PIGLIN ? 0.5 : 0.0;
-                    yield Occlusion.blockHidden(pos, margin);
+                if (!(state.getBlock() instanceof AbstractSkullBlock skull)) {
+                    return false;
                 }
-                yield false;
+                SkullBlock.Type type = skull.getType();
+                margin = type == SkullBlock.Types.DRAGON ? 1.0 : type == SkullBlock.Types.PIGLIN ? 0.5 : 0.0;
+                minY = -margin;
+                maxY = 1.0 + margin;
             }
-            case SIGN -> Occlusion.blockHidden(pos, 0.0, 0.0, 0.0, 1.0, state.getBlock() instanceof StandingSignBlock ? 1.1 : 1.0, 1.0);
-            case BANNER -> state.getBlock() instanceof BannerBlock
-                    ? Occlusion.blockHidden(pos, 0.0, 0.0, 0.0, 1.0, 2.0, 1.0)
-                    : Occlusion.blockHidden(pos, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0);
-        };
+            case SIGN -> maxY = state.getBlock() instanceof StandingSignBlock ? 1.1 : 1.0;
+            case BANNER -> {
+                if (state.getBlock() instanceof BannerBlock) {
+                    maxY = 2.0;
+                } else {
+                    minY = -1.0;
+                }
+            }
+        }
+        box[0] = -margin;
+        box[1] = minY;
+        box[2] = -margin;
+        box[3] = 1.0 + margin;
+        box[4] = maxY;
+        box[5] = 1.0 + margin;
+        return true;
     }
 
     boolean valid(BlockEntity blockEntity, BlockState state) {
@@ -146,13 +166,17 @@ public enum Kind {
     }
 
     static boolean outlineVisible(BlockPos pos) {
-        Minecraft minecraft = Minecraft.getInstance();
-        LocalPlayer player = minecraft.player;
-        if (player != null && minecraft.options.getCameraType().isFirstPerson() && player.isScoping()) {
+        if (outlineForced()) {
             return true;
         }
-        Entity camera = minecraft.getCameraEntity();
+        Entity camera = Minecraft.getInstance().getCameraEntity();
         return camera != null && camera.distanceToSqr(Vec3.atCenterOf(pos)) < 256.0;
+    }
+
+    static boolean outlineForced() {
+        Minecraft minecraft = Minecraft.getInstance();
+        LocalPlayer player = minecraft.player;
+        return player != null && minecraft.options.getCameraType().isFirstPerson() && player.isScoping();
     }
 
     private static SignText front(SignBlockEntity sign) {

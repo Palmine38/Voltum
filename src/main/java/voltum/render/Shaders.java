@@ -1,5 +1,7 @@
 package voltum.render;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
 
 public final class Shaders {
@@ -8,10 +10,21 @@ public final class Shaders {
     private static Object irisApi;
     private static boolean checked;
     private static boolean active;
-    private static java.lang.reflect.Field shadowPass;
-    private static boolean shadowTried;
 
     private Shaders() {
+    }
+
+    private static final class ShadowFlag {
+
+        static final MethodHandle ACTIVE = find();
+
+        private static MethodHandle find() {
+            try {
+                return MethodHandles.publicLookup().findStaticGetter(Class.forName("net.irisshaders.iris.shadows.ShadowRenderer"), "ACTIVE", boolean.class);
+            } catch (ReflectiveOperationException | LinkageError e) {
+                return MethodHandles.constant(boolean.class, false);
+            }
+        }
     }
 
     public static boolean active() {
@@ -38,17 +51,9 @@ public final class Shaders {
         if (!active()) {
             return false;
         }
-        if (!shadowTried) {
-            shadowTried = true;
-            try {
-                shadowPass = Class.forName("net.irisshaders.iris.shadows.ShadowRenderer").getField("ACTIVE");
-            } catch (ReflectiveOperationException | LinkageError e) {
-                shadowPass = null;
-            }
-        }
         try {
-            return shadowPass != null && shadowPass.getBoolean(null);
-        } catch (IllegalAccessException e) {
+            return (boolean) ShadowFlag.ACTIVE.invokeExact();
+        } catch (Throwable e) {
             return false;
         }
     }

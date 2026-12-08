@@ -3,7 +3,7 @@
   "id": "voltum",
   "version": "${version}",
   "name": "Voltum",
-  "description": "Client-side only. Makes player heads, skulls, signs, hanging signs and banners much cheaper to render, with no visual difference. Works with Sodium and Iris.",
+  "description": "Client-side only. Makes player heads, skulls, signs, hanging signs, banners, armor stands, cushions, block displays and text displays much cheaper to render, with no visual difference. Works with Sodium and Iris.",
   "authors": [
     "Palmine38"
   ],

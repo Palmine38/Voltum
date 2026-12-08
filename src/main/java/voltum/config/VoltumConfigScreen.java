@@ -22,7 +22,7 @@ public class VoltumConfigScreen extends Screen {
     private static final String[] OPTIONS = {"headsEnabled", "headAtlas", "headBatching", "headSkinCache", "headBake", "headDistanceCulling", "headDistance", "headOcclusion",
             "signsEnabled", "signBake", "signDistanceCulling", "signDistance", "signOcclusion",
             "bannersEnabled", "bannerBake", "bannerWave", "bannerDistanceCulling", "bannerDistance", "bannerOcclusion",
-            "entitiesEnabled", "entityBatching", "standBake"};
+            "entitiesEnabled", "entityBatching", "standBake", "cushionBake", "blockDisplayBake", "textDisplayBake", "entityOcclusion", "particleOcclusion"};
     private static final String[] PAGES = {"heads", "signs", "banners", "entities"};
 
     private final Screen parent;
@@ -85,6 +85,14 @@ public class VoltumConfigScreen extends Screen {
             boolean on = values.bool("entitiesEnabled");
             rows.addChild(toggle("entitiesEnabled", WIDTH * 2 + SPACING), 2);
             rows.addChild(activeIf(toggle("standBake", WIDTH), on));
+            //#if MC >= 26.3
+            rows.addChild(activeIf(toggle("cushionBake", WIDTH), on));
+            //#endif
+            rows.addChild(activeIf(toggle("blockDisplayBake", WIDTH), on));
+            rows.addChild(activeIf(toggle("textDisplayBake", WIDTH), on));
+            rows.addChild(activeIf(toggle("entityOcclusion", WIDTH), on && (values.bool("standBake") || values.bool("cushionBake") || values.bool("blockDisplayBake")
+                    || values.bool("textDisplayBake"))));
+            rows.addChild(activeIf(toggle("particleOcclusion", WIDTH), on));
             rows.addChild(activeIf(toggle("entityBatching", WIDTH), on));
         }
         rows.addChild(button(Component.translatable(KEY + "resetAll"), KEY + "resetAll.tooltip", () -> {

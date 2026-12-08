@@ -47,6 +47,7 @@ public class Voltum implements ClientModInitializer {
             BakedBlocks.INSTANCE.tick();
             BakedEntities.INSTANCE.tick();
         });
+        Diagnostics.register();
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> onRenderThread(client, () -> {
             BakedBlocks.INSTANCE.clear();
             BakedEntities.INSTANCE.clear();

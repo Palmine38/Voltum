@@ -15,6 +15,9 @@ public final class BlockCulling {
         if (kind == null) {
             return false;
         }
+        if (BakedBlocks.INSTANCE.isBaked(blockEntity)) {
+            return false;
+        }
         if (kind.distanceCulling()) {
             Vec3 camera = Cameras.position();
             double distance = kind.distance();
@@ -22,6 +25,6 @@ public final class BlockCulling {
                 return true;
             }
         }
-        return Occlusion.active() && kind.occlusion() && !BakedBlocks.INSTANCE.isBaked(blockEntity) && !Shaders.shadowPass() && kind.occluded(blockEntity);
+        return Occlusion.active() && kind.occlusion() && !Shaders.shadowPass() && kind.occluded(blockEntity);
     }
 }

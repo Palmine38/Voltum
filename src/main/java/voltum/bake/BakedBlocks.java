@@ -18,14 +18,19 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.util.Mth;
+//#if MC >= 26.1
+import net.minecraft.util.ARGB;
+//#endif
 import net.minecraft.world.item.component.ResolvableProfile;
 import net.minecraft.world.level.block.AbstractSkullBlock;
 import net.minecraft.world.level.block.SkullBlock;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.SkullBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
@@ -34,11 +39,13 @@ import voltum.Voltum;
 import voltum.VoltumConfig;
 import voltum.atlas.HeadAtlas;
 import voltum.render.Cameras;
+import voltum.render.FrameBudget;
 import voltum.render.HeadRendering;
 import voltum.render.IrisCompat;
-import voltum.render.MoreCullingCompat;
 import voltum.render.Occlusion;
 import voltum.render.Shaders;
+import voltum.render.SignTextCulling;
+import voltum.render.SodiumBlockEntities;
 import voltum.render.VertexRecorder;
 
 import java.util.ArrayList;
@@ -55,7 +62,14 @@ import net.minecraft.world.item.ItemDisplayContext;
 //#if MC >= 26.1
 import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.math.MatrixUtil;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
+import net.minecraft.core.Direction;
+import net.fabricmc.fabric.api.client.renderer.v1.mesh.MeshView;
+import net.fabricmc.fabric.api.client.renderer.v1.mesh.QuadView;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
+import org.joml.Vector3f;
+import java.util.function.Function;
 //#endif
 //#if MC >= 26.1 && MC < 26.3
 import com.mojang.blaze3d.vertex.SheetedDecalTextureGenerator;
@@ -123,24 +137,38 @@ public final class BakedBlocks {
     private static final int REBUILDS_PER_FRAME = 16;
     private static final long REBUILD_NANOS = 2000000L;
     private static final int CHECK_INTERVAL = 4;
+    private static final int LIGHT_INTERVAL = 4;
     private static final int RETRY_TICKS = 20;
     private static final int UNSTABLE_WINDOW = 40;
     private static final int UNSTABLE_COOLDOWN = 100;
+    private static final double[] BOX = new double[6];
+    private static final double[] MEMBER_BOX = new double[6];
 
     @SuppressWarnings("unchecked")
     private final Long2ObjectOpenHashMap<Section>[] sections = new Long2ObjectOpenHashMap[Kind.ALL.length];
     private final LongLinkedOpenHashSet[] pending = new LongLinkedOpenHashSet[Kind.ALL.length];
-    private final PoseStack poseStack = new PoseStack();
+    private final List<Section> dirty = new ArrayList<>();
+    private PoseStack poseStack = new PoseStack();
     private ClientLevel level;
     private int atlasGeneration;
     private int frame;
+    private int outlineFrame = -1;
+    private boolean outlineForced;
+    private boolean outlineCamera;
+    private double outlineX;
+    private double outlineY;
+    private double outlineZ;
     private int tick;
+    private int bakeVersion;
+    private long bakeDeadline;
+    private long longestBake;
     private final int[] rebuilds = new int[Kind.ALL.length];
     private boolean recording;
     private boolean textFiltering;
     private boolean unicodeFont;
     private Object2IntMap<BlockState> irisIds;
     private Section recordingSection;
+    private Section building;
     private BlockEntity recordingMember;
     private Flag memberFlag;
 
@@ -157,13 +185,25 @@ public final class BakedBlocks {
         final int originX;
         final int originY;
         final int originZ;
+        final int phase;
+        final int lightPhase;
+        boolean dirty;
+        boolean refreshing;
         final List<BlockEntity> members = new ArrayList<>();
+        final List<Entity> entities = new ArrayList<>();
         final List<BlockState> states = new ArrayList<>();
         final List<Object> firsts = new ArrayList<>();
         final List<Object> seconds = new ArrayList<>();
         final IntArrayList lights = new IntArrayList();
         final IntArrayList outlineMembers = new IntArrayList();
         final BooleanArrayList outlines = new BooleanArrayList();
+        int outlinesOn;
+        double outlineMinX;
+        double outlineMinY;
+        double outlineMinZ;
+        double outlineMaxX;
+        double outlineMaxY;
+        double outlineMaxZ;
         final List<Group> groups = new ArrayList<>();
         Group recordingGroup;
         SectionMesh mesh;
@@ -189,6 +229,18 @@ public final class BakedBlocks {
         boolean occluded;
         int lastDirtyTick = -UNSTABLE_WINDOW;
         int cooldownUntil = Integer.MIN_VALUE;
+        int lastFrame = -1;
+        String lastPath = "never drawn";
+        int bakeTick;
+        Vec3 bakeCamera;
+        Class<?> bakeScreen;
+        int bakeTextCulling;
+        AABB bounds;
+        final List<BlockEntity> candidates = new ArrayList<>();
+        int buildIndex;
+        double buildViewDistance;
+        boolean building;
+        boolean buildDirty;
 
         Section(long key, Kind kind) {
             this.key = key;
@@ -196,6 +248,8 @@ public final class BakedBlocks {
             this.originX = SectionPos.sectionToBlockCoord(SectionPos.x(key));
             this.originY = SectionPos.sectionToBlockCoord(SectionPos.y(key));
             this.originZ = SectionPos.sectionToBlockCoord(SectionPos.z(key));
+            this.phase = SectionPos.x(key) + SectionPos.y(key) + SectionPos.z(key) & CHECK_INTERVAL - 1;
+            this.lightPhase = SectionPos.x(key) - SectionPos.z(key) + (SectionPos.y(key) >> 1) & LIGHT_INTERVAL - 1;
         }
 
         Group group(int id) {
@@ -233,12 +287,16 @@ public final class BakedBlocks {
             //#endif
             if (flag != null) {
                 MovingLayer layer = recordingGroup.moving.computeIfAbsent(type, t -> new MovingLayer());
-                layer.mark(flag, members.size());
+                layer.mark(flag, memberCount());
                 return layer.recorder;
             }
             VertexRecorder recorder = recordingGroup.layers.computeIfAbsent(type, t -> new VertexRecorder());
-            recorder.mark(members.size());
+            recorder.mark(memberCount());
             return recorder;
+        }
+
+        int memberCount() {
+            return entity ? entities.size() : members.size();
         }
 
         boolean[] inRange(Vec3 camera) {
@@ -352,6 +410,26 @@ public final class BakedBlocks {
         return recording;
     }
 
+    public int bakeVersion() {
+        return bakeVersion;
+    }
+
+    public Object bakedSection(BlockEntity blockEntity) {
+        Section section = ((Bakeable) blockEntity).voltum$section();
+        return section != null && section.baked ? section : null;
+    }
+
+    public boolean breakingBlocks() {
+        if (level == null) {
+            return false;
+        }
+        //#if MC >= 26.2
+        return !level.destructionProgress().isEmpty();
+        //#else
+        return !((LevelRendererAccessor) Minecraft.getInstance().levelRenderer).fh$destructionProgress().isEmpty();
+        //#endif
+    }
+
     public boolean isBaked(BlockEntity blockEntity) {
         Section section = ((Bakeable) blockEntity).voltum$section();
         return section != null && section.baked;
@@ -364,6 +442,16 @@ public final class BakedBlocks {
         int generation = Occlusion.generation();
         if (section.occlusionGeneration == generation) {
             return section.occluded;
+        }
+        if (section.members.size() > 1 && sectionBox(section)) {
+            boolean hidden = Occlusion.sectionHidden(BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]);
+            if (hidden || !Occlusion.settled()) {
+                if (Occlusion.settled()) {
+                    section.occlusionGeneration = generation;
+                    section.occluded = true;
+                }
+                return hidden;
+            }
         }
         boolean hidden = true;
         boolean settled = true;
@@ -380,6 +468,45 @@ public final class BakedBlocks {
             section.occluded = hidden;
         }
         return hidden;
+    }
+
+    private static boolean sectionBox(Section section) {
+        double[] box = MEMBER_BOX;
+        for (int i = 0; i < section.members.size(); i++) {
+            BlockEntity member = section.members.get(i);
+            if (!section.kind.box(member, box)) {
+                return false;
+            }
+            BlockPos pos = member.getBlockPos();
+            for (int axis = 0; axis < 3; axis++) {
+                int origin = axis == 0 ? pos.getX() : axis == 1 ? pos.getY() : pos.getZ();
+                double min = origin + box[axis];
+                double max = origin + box[axis + 3];
+                if (i == 0 || min < BOX[axis]) {
+                    BOX[axis] = min;
+                }
+                if (i == 0 || max > BOX[axis + 3]) {
+                    BOX[axis + 3] = max;
+                }
+            }
+        }
+        return true;
+    }
+
+    public int staleMembers() {
+        int count = 0;
+        for (Long2ObjectOpenHashMap<Section> map : sections) {
+            for (Section section : map.values()) {
+                if (section.baked) {
+                    for (BlockEntity member : section.members) {
+                        if (member.isRemoved()) {
+                            count++;
+                        }
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     public int bakedCount() {
@@ -439,13 +566,61 @@ public final class BakedBlocks {
     }
 
     private boolean outlinesChanged(Section section) {
-        for (int i = 0; i < section.outlineMembers.size(); i++) {
-            BlockEntity member = section.members.get(section.outlineMembers.getInt(i));
-            if (Kind.outlineVisible(member.getBlockPos()) != section.outlines.getBoolean(i)) {
-                markDirty(section);
-                return true;
+        int size = section.outlineMembers.size();
+        if (size == 0 || section.refreshing) {
+            return false;
+        }
+        if (outlineFrame != frame) {
+            outlineFrame = frame;
+            outlineForced = Kind.outlineForced();
+            Entity camera = Minecraft.getInstance().getCameraEntity();
+            outlineCamera = camera != null;
+            if (camera != null) {
+                outlineX = camera.getX();
+                outlineY = camera.getY();
+                outlineZ = camera.getZ();
             }
         }
+        boolean changed;
+        if (outlineForced) {
+            changed = section.outlinesOn != size;
+        } else if (!outlineCamera) {
+            changed = section.outlinesOn != 0;
+        } else {
+            double fx = Math.max(Math.abs(outlineX - section.outlineMinX), Math.abs(outlineX - section.outlineMaxX));
+            double fy = Math.max(Math.abs(outlineY - section.outlineMinY), Math.abs(outlineY - section.outlineMaxY));
+            double fz = Math.max(Math.abs(outlineZ - section.outlineMinZ), Math.abs(outlineZ - section.outlineMaxZ));
+            double nx = Math.clamp(outlineX, section.outlineMinX, section.outlineMaxX) - outlineX;
+            double ny = Math.clamp(outlineY, section.outlineMinY, section.outlineMaxY) - outlineY;
+            double nz = Math.clamp(outlineZ, section.outlineMinZ, section.outlineMaxZ) - outlineZ;
+            if (fx * fx + fy * fy + fz * fz < 256.0) {
+                changed = section.outlinesOn != size;
+            } else if (nx * nx + ny * ny + nz * nz >= 256.0) {
+                changed = section.outlinesOn != 0;
+            } else {
+                changed = false;
+                for (int i = 0; i < size; i++) {
+                    BlockPos pos = section.members.get(section.outlineMembers.getInt(i)).getBlockPos();
+                    double dx = pos.getX() + 0.5 - outlineX;
+                    double dy = pos.getY() + 0.5 - outlineY;
+                    double dz = pos.getZ() + 0.5 - outlineZ;
+                    if (dx * dx + dy * dy + dz * dz < 256.0 != section.outlines.getBoolean(i)) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!changed) {
+            return false;
+        }
+        if (tick - section.lastDirtyTick < UNSTABLE_WINDOW) {
+            markDirty(section);
+            return true;
+        }
+        section.lastDirtyTick = tick;
+        section.refreshing = true;
+        pending[section.kind.ordinal()].add(section.key);
         return false;
     }
 
@@ -492,6 +667,12 @@ public final class BakedBlocks {
     public void flush(boolean sorted) {
         SectionMesh.flush(sorted);
     }
+    //#if MC >= 1.21.11 && MC < 26.1
+
+    public void flushLate() {
+        SectionMesh.flushLate();
+    }
+    //#endif
     //#if MC >= 26.3
 
     public void prepareGpu() {
@@ -518,6 +699,11 @@ public final class BakedBlocks {
         }
     }
 
+    public boolean replayed(BlockEntity blockEntity) {
+        Section section = ((Bakeable) blockEntity).voltum$section();
+        return section != null && section.baked && section.replayedFrame == (section.shaders && Shaders.shadowPass() ? frame * 2 + 1 : frame * 2);
+    }
+
     public BlockEntityRenderState extract(BlockEntity blockEntity, float partialTick, Object crumbling) {
         Section section = enter(blockEntity, crumbling == null);
         if (section == null) {
@@ -531,7 +717,10 @@ public final class BakedBlocks {
             section.replayedFrame = pass;
             Vec3 camera = Cameras.position();
             int range = range(section, camera);
-            if (range != 0 && !occluded(section)) {
+            boolean hidden = range != 0 && occluded(section);
+            section.lastFrame = frame;
+            section.lastPath = range == 0 ? "out of range" : hidden ? "occluded" : "queued";
+            if (range != 0 && !hidden) {
                 return new BakedState(section, blockEntity, partialTick, range > 0 ? null : section.inRange(camera).clone());
             }
         }
@@ -551,8 +740,10 @@ public final class BakedBlocks {
         float partialTick = state.partialTick;
         boolean[] members = state.members;
         if ((submittingLevel || section.shaders && Shaders.shadowPass()) && SectionMesh.queue(section, poseStack.last(), ox, oy, oz, gameTime, partialTick, members)) {
+            section.lastPath = "gpu";
             return;
         }
+        section.lastPath = "cpu";
         boolean iris = section.shaders && IrisCompat.available();
         boolean ids = iris && irisIds != null && IrisCompat.renderingLevel();
         if (iris) {
@@ -588,6 +779,11 @@ public final class BakedBlocks {
         }
     }
     //#else
+    public boolean replayed(BlockEntity blockEntity, MultiBufferSource buffers) {
+        Section section = ((Bakeable) blockEntity).voltum$section();
+        return section != null && section.baked && section.replayedFrame == frame && section.replayedTarget == buffers;
+    }
+
     public boolean render(BlockEntity blockEntity, float partialTick, PoseStack poseStack, MultiBufferSource buffers) {
         Section section = enter(blockEntity, buffers instanceof MultiBufferSource.BufferSource);
         if (section == null) {
@@ -601,15 +797,16 @@ public final class BakedBlocks {
             section.replayedTarget = buffers;
             Vec3 camera = Cameras.position();
             int range = range(section, camera);
-            if (range < 0 && !occluded(section)) {
-                boolean[] members = section.inRange(camera);
+            boolean hidden = range != 0 && occluded(section);
+            section.lastFrame = frame;
+            section.lastPath = range == 0 ? "out of range" : hidden ? "occluded" : "gpu";
+            if (range != 0 && !hidden) {
+                boolean[] members = range < 0 ? section.inRange(camera) : null;
                 if (!((buffers == Minecraft.getInstance().renderBuffers().bufferSource() || section.shaders && Shaders.shadowPass())
                         && queue(section, blockEntity, partialTick, poseStack.last(), members))) {
+                    section.lastPath = "cpu";
                     replay(section, blockEntity, partialTick, poseStack.last(), buffers, members);
                 }
-            } else if (range > 0 && !occluded(section) && !((buffers == Minecraft.getInstance().renderBuffers().bufferSource() || section.shaders && Shaders.shadowPass())
-                    && queue(section, blockEntity, partialTick, poseStack.last(), null))) {
-                replay(section, blockEntity, partialTick, poseStack.last(), buffers, null);
             }
         }
         return true;
@@ -721,7 +918,13 @@ public final class BakedBlocks {
             return;
         }
         long key = SectionPos.asLong(blockEntity.getBlockPos());
+        if (pending[kind.ordinal()].contains(key)) {
+            return;
+        }
         Section section = sections[kind.ordinal()].get(key);
+        if (section != null && section.building) {
+            return;
+        }
         if (section != null && tick < section.cooldownUntil) {
             bakeable.voltum$setRetryTick(section.cooldownUntil);
             return;
@@ -733,8 +936,23 @@ public final class BakedBlocks {
         pending[kind.ordinal()].add(key);
     }
 
+    public long bakeDeadline() {
+        return bakeDeadline;
+    }
+
+    public long longestBake(boolean reset) {
+        long longest = longestBake;
+        if (reset) {
+            longestBake = 0L;
+        }
+        return longest;
+    }
+
     public void beginFrame() {
         frame++;
+        long now = System.nanoTime();
+        long shared = FrameBudget.deadline();
+        bakeDeadline = shared > now - REBUILD_NANOS ? Math.min(shared, now + REBUILD_NANOS) : now + REBUILD_NANOS;
         SectionMesh.beginFrame();
         Object2IntMap<BlockState> ids = shaderPack() && IrisCompat.available() ? IrisCompat.blockStateIds() : null;
         if (ids != irisIds) {
@@ -747,8 +965,40 @@ public final class BakedBlocks {
             }
             return;
         }
+        if (!dirty.isEmpty()) {
+            for (Section section : dirty) {
+                if (!section.dirty) {
+                    continue;
+                }
+                section.dirty = false;
+                if (section.baked && stale(section, true)) {
+                    markDirty(section);
+                    if (tick >= section.cooldownUntil && frame - section.lastFrame <= 2) {
+                        pending[section.kind.ordinal()].add(section.key);
+                    }
+                }
+            }
+            dirty.clear();
+        }
+        long start = System.nanoTime();
+        bake();
+        longestBake = Math.max(longestBake, System.nanoTime() - start);
+    }
+
+    private void bake() {
         int budget = REBUILDS_PER_FRAME;
-        long deadline = System.nanoTime() + REBUILD_NANOS;
+        long deadline = bakeDeadline;
+        boolean progressed = false;
+        if (building != null) {
+            Section section = building;
+            if (!active(section.kind)) {
+                unbake(section);
+                sections[section.kind.ordinal()].remove(section.key);
+            } else if (!build(section, deadline)) {
+                return;
+            }
+            progressed = true;
+        }
         for (Kind kind : Kind.ALL) {
             LongLinkedOpenHashSet queue = pending[kind.ordinal()];
             if (queue.isEmpty()) {
@@ -760,13 +1010,20 @@ public final class BakedBlocks {
             }
             Long2ObjectOpenHashMap<Section> map = sections[kind.ordinal()];
             while (!queue.isEmpty() && budget-- > 0) {
+                if (progressed && System.nanoTime() > deadline) {
+                    return;
+                }
                 long key = queue.removeFirstLong();
                 Section section = map.get(key);
                 if (section == null) {
                     section = new Section(key, kind);
                     map.put(key, section);
                 }
-                rebuild(section);
+                progressed = true;
+                if (!rebuild(section, deadline)) {
+                    building = section;
+                    return;
+                }
                 if (System.nanoTime() > deadline) {
                     budget = 0;
                 }
@@ -778,19 +1035,31 @@ public final class BakedBlocks {
         return rebuilds[kind.ordinal()];
     }
 
-    private void rebuild(Section section) {
+    private boolean rebuild(Section section, long deadline) {
         rebuilds[section.kind.ordinal()]++;
         unbake(section);
-        Long2ObjectOpenHashMap<Section> map = sections[section.kind.ordinal()];
         LevelChunk chunk = level.getChunkSource().getChunk(SectionPos.x(section.key), SectionPos.z(section.key), false);
         if (chunk == null) {
-            map.remove(section.key);
-            return;
+            sections[section.kind.ordinal()].remove(section.key);
+            return true;
         }
-        BlockEntityRenderDispatcher dispatcher = Minecraft.getInstance().getBlockEntityRenderDispatcher();
-        Vec3 camera = Cameras.position();
+        int sectionY = SectionPos.y(section.key);
+        for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
+            if (Kind.of(blockEntity) == section.kind && SectionPos.blockToSectionCoord(blockEntity.getBlockPos().getY()) == sectionY) {
+                section.candidates.add(blockEntity);
+            }
+        }
         section.shaders = shaderPack();
         section.recordingGroup = section.group(0);
+        section.buildIndex = 0;
+        section.buildViewDistance = Double.MAX_VALUE;
+        section.building = true;
+        return build(section, deadline);
+    }
+
+    private boolean build(Section section, long deadline) {
+        BlockEntityRenderDispatcher dispatcher = Minecraft.getInstance().getBlockEntityRenderDispatcher();
+        Vec3 camera = Cameras.position();
         recordingSection = section;
         //#if MC >= 1.21.9
         CameraRenderState cameraState = new CameraRenderState();
@@ -798,15 +1067,17 @@ public final class BakedBlocks {
         //#else
         MultiBufferSource recorder = section::recorder;
         //#endif
-        int sectionY = SectionPos.y(section.key);
-        double viewDistance = Double.MAX_VALUE;
-        boolean signTextCulling = section.kind == Kind.SIGN && MoreCullingCompat.pauseSignTextCulling();
+        List<BlockEntity> candidates = section.candidates;
+        int signTextCulling = section.kind == Kind.SIGN ? SignTextCulling.pause() : 0;
         recording = true;
+        int done = 0;
         try {
-            for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
-                if (Kind.of(blockEntity) != section.kind || SectionPos.blockToSectionCoord(blockEntity.getBlockPos().getY()) != sectionY) {
-                    continue;
+            while (section.buildIndex < candidates.size()) {
+                if (done++ > 0 && System.nanoTime() > deadline) {
+                    building = section;
+                    return false;
                 }
+                BlockEntity blockEntity = candidates.get(section.buildIndex++);
                 if (!bakeable(blockEntity, section.kind)) {
                     ((Bakeable) blockEntity).voltum$setRetryTick(tick + RETRY_TICKS);
                     continue;
@@ -846,15 +1117,31 @@ public final class BakedBlocks {
                 //#endif
                 section.flag = null;
                 if (blockEntity instanceof SignBlockEntity sign && Kind.outlineDependsOnCamera(sign)) {
+                    boolean visible = Kind.outlineVisible(pos);
+                    if (section.outlineMembers.isEmpty()) {
+                        section.outlineMinX = section.outlineMaxX = pos.getX() + 0.5;
+                        section.outlineMinY = section.outlineMaxY = pos.getY() + 0.5;
+                        section.outlineMinZ = section.outlineMaxZ = pos.getZ() + 0.5;
+                    } else {
+                        section.outlineMinX = Math.min(section.outlineMinX, pos.getX() + 0.5);
+                        section.outlineMinY = Math.min(section.outlineMinY, pos.getY() + 0.5);
+                        section.outlineMinZ = Math.min(section.outlineMinZ, pos.getZ() + 0.5);
+                        section.outlineMaxX = Math.max(section.outlineMaxX, pos.getX() + 0.5);
+                        section.outlineMaxY = Math.max(section.outlineMaxY, pos.getY() + 0.5);
+                        section.outlineMaxZ = Math.max(section.outlineMaxZ, pos.getZ() + 0.5);
+                    }
                     section.outlineMembers.add(section.members.size());
-                    section.outlines.add(Kind.outlineVisible(pos));
+                    section.outlines.add(visible);
+                    if (visible) {
+                        section.outlinesOn++;
+                    }
                 }
                 section.members.add(blockEntity);
                 section.states.add(blockEntity.getBlockState());
                 section.firsts.add(section.kind.first(blockEntity));
                 section.seconds.add(section.kind.second(blockEntity));
                 section.lights.add(light);
-                viewDistance = Math.min(viewDistance, renderer.getViewDistance());
+                section.buildViewDistance = Math.min(section.buildViewDistance, renderer.getViewDistance());
                 double cx = pos.getX() + 0.5;
                 double cy = pos.getY() + 0.5;
                 double cz = pos.getZ() + 0.5;
@@ -873,9 +1160,10 @@ public final class BakedBlocks {
             }
         } catch (RuntimeException e) {
             Voltum.LOGGER.warn("Could not bake the {} of a section, they are drawn the normal way", section.kind.name().toLowerCase(Locale.ROOT), e);
+            poseStack = new PoseStack();
             unbake(section);
             section.cooldownUntil = Integer.MAX_VALUE;
-            return;
+            return true;
         } finally {
             recording = false;
             recordingSection = null;
@@ -883,19 +1171,40 @@ public final class BakedBlocks {
             memberFlag = null;
             section.flag = null;
             section.tag = -1;
-            if (signTextCulling) {
-                MoreCullingCompat.resumeSignTextCulling();
+            if (signTextCulling != 0) {
+                SignTextCulling.resume(signTextCulling);
             }
         }
-        if (section.members.isEmpty()) {
-            map.remove(section.key);
-            return;
+        section.building = false;
+        section.candidates.clear();
+        if (building == section) {
+            building = null;
         }
-        section.viewDistance = viewDistance;
+        if (section.members.isEmpty()) {
+            sections[section.kind.ordinal()].remove(section.key);
+            return true;
+        }
+        section.viewDistance = section.buildViewDistance;
         section.baked = true;
+        section.bakeTick = tick;
+        section.bakeCamera = camera;
+        //#if MC >= 26.2
+        Object screen = Minecraft.getInstance().gui.screen();
+        //#else
+        Object screen = Minecraft.getInstance().screen;
+        //#endif
+        section.bakeScreen = screen == null ? null : screen.getClass();
+        section.bakeTextCulling = signTextCulling;
+        bakeVersion++;
         for (BlockEntity member : section.members) {
             ((Bakeable) member).voltum$setSection(section);
         }
+        if (section.buildDirty) {
+            section.buildDirty = false;
+            section.dirty = true;
+            dirty.add(section);
+        }
+        return true;
     }
 
     private boolean bakeable(BlockEntity blockEntity, Kind kind) {
@@ -929,9 +1238,13 @@ public final class BakedBlocks {
     }
 
     private boolean unchanged(Section section, int i) {
+        return unchanged(section, i, true);
+    }
+
+    private boolean unchanged(Section section, int i, boolean light) {
         BlockEntity member = section.members.get(i);
         if (member.isRemoved() || member.getBlockState() != section.states.get(i) || section.kind.first(member) != section.firsts.get(i)
-                || section.kind.second(member) != section.seconds.get(i) || light(member.getBlockPos()) != section.lights.getInt(i)) {
+                || section.kind.second(member) != section.seconds.get(i) || light && light(member.getBlockPos()) != section.lights.getInt(i)) {
             return false;
         }
         if (section.kind == Kind.HEAD) {
@@ -947,7 +1260,24 @@ public final class BakedBlocks {
         //#endif
     }
 
+    private boolean stale(Section section, boolean light) {
+        for (int i = 0; i < section.members.size(); i++) {
+            if (!unchanged(section, i, light)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void unbake(Section section) {
+        section.dirty = false;
+        section.refreshing = false;
+        section.building = false;
+        section.buildDirty = false;
+        section.candidates.clear();
+        if (building == section) {
+            building = null;
+        }
         for (BlockEntity member : section.members) {
             if (((Bakeable) member).voltum$section() == section) {
                 ((Bakeable) member).voltum$setSection(null);
@@ -960,11 +1290,13 @@ public final class BakedBlocks {
         section.lights.clear();
         section.outlineMembers.clear();
         section.outlines.clear();
+        section.outlinesOn = 0;
         section.groups.clear();
         section.recordingGroup = null;
         section.flag = null;
         section.occlusionGeneration = -1;
         section.baked = false;
+        bakeVersion++;
         if (section.mesh != null) {
             section.mesh.close();
         }
@@ -981,15 +1313,97 @@ public final class BakedBlocks {
     }
 
     public void sectionDirty(int x, int y, int z) {
-        Occlusion.blocksChanged(x, y, z);
         long key = SectionPos.asLong(x, y, z);
         for (Long2ObjectOpenHashMap<Section> map : sections) {
             if (!map.isEmpty()) {
                 Section section = map.get(key);
-                if (section != null) {
-                    markDirty(section);
+                if (section != null && section.baked && !section.dirty) {
+                    section.dirty = true;
+                    dirty.add(section);
+                } else if (section != null && section.building) {
+                    section.buildDirty = true;
                 }
             }
+        }
+    }
+
+    public void blocksDirty(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        for (int x = minX >> 4; x <= maxX >> 4; x++) {
+            for (int y = minY >> 4; y <= maxY >> 4; y++) {
+                for (int z = minZ >> 4; z <= maxZ >> 4; z++) {
+                    sectionDirty(x, y, z);
+                }
+            }
+        }
+    }
+
+    public String describe(BlockEntity blockEntity) {
+        StringBuilder out = new StringBuilder();
+        Kind kind = Kind.of(blockEntity);
+        long key = SectionPos.asLong(blockEntity.getBlockPos());
+        out.append(blockEntity.getBlockState()).append(" at ").append(blockEntity.getBlockPos().toShortString()).append(", kind ").append(kind)
+                .append(kind == null ? "" : ", enabled " + active(kind)).append(", gpu ").append(SectionMesh.enabled).append(", shader pack ").append(shaderPack())
+                .append(", tick ").append(tick).append(", frame ").append(frame).append(", retry tick ").append(((Bakeable) blockEntity).voltum$retryTick());
+        if (kind == Kind.SIGN) {
+            for (Object side : new Object[] {kind.first(blockEntity), kind.second(blockEntity)}) {
+                if (side instanceof net.minecraft.world.level.block.entity.SignText text) {
+                    StringBuilder lines = new StringBuilder();
+                    for (net.minecraft.network.chat.Component line : text.getMessages(false)) {
+                        lines.append(lines.isEmpty() ? "" : " | ").append(line.getString());
+                    }
+                    out.append("\n").append(side == kind.first(blockEntity) ? "front" : "back").append(" text: ").append(lines).append(", glowing ")
+                            .append(text.hasGlowingText()).append(", color ").append(text.getColor());
+                }
+            }
+        }
+        Section section = ((Bakeable) blockEntity).voltum$section();
+        if (section == null) {
+            Section waiting = kind == null ? null : sections[kind.ordinal()].get(key);
+            out.append("\nnot baked, pending ").append(kind != null && pending[kind.ordinal()].contains(key)).append(", cooling down until ")
+                    .append(waiting == null ? "-" : waiting.cooldownUntil);
+            return out.toString();
+        }
+        int member = section.members.indexOf(blockEntity);
+        out.append("\nsection baked ").append(section.baked).append(", ").append(section.members.size()).append(" members, this one ").append(member)
+                .append(", baked at tick ").append(section.bakeTick).append(" (").append(bakeInfo(section)).append(")")
+                .append("\nlast drawn at frame ").append(section.lastFrame).append(" (").append(section.lastPath).append("), occluded ").append(section.occluded)
+                .append(", unchanged ").append(member >= 0 && unchanged(section, member))
+                .append(", light baked ").append(member >= 0 ? Integer.toHexString(section.lights.getInt(member)) : "-")
+                .append(" now ").append(Integer.toHexString(light(blockEntity.getBlockPos())));
+        for (Group group : section.groups) {
+            out.append("\ngroup ").append(group.id);
+            for (Map.Entry<RenderType, VertexRecorder> layer : group.layers.entrySet()) {
+                out.append("\n  ").append(layer.getKey()).append(": ").append(layer.getValue().describe(member));
+            }
+            for (Map.Entry<RenderType, MovingLayer> layer : group.moving.entrySet()) {
+                out.append("\n  moving ").append(layer.getKey()).append(": ").append(layer.getValue().recorder.data.size() / VertexRecorder.STRIDE)
+                        .append(" vertices in the layer");
+            }
+        }
+        out.append('\n').append(section.mesh == null ? "no GPU mesh" : section.mesh.describe(section));
+        return out.toString();
+    }
+
+    private static String bakeInfo(Section section) {
+        Vec3 camera = section.bakeCamera;
+        if (camera == null) {
+            return "";
+        }
+        return String.format(Locale.ROOT, "camera %.1f %.1f %.1f, screen %s, text culling paused %d", camera.x, camera.y, camera.z,
+                section.bakeScreen == null ? "none" : section.bakeScreen.getSimpleName(), section.bakeTextCulling);
+    }
+
+    public void reupload(BlockEntity blockEntity) {
+        Section section = ((Bakeable) blockEntity).voltum$section();
+        if (section != null && section.mesh != null) {
+            section.mesh.close();
+        }
+    }
+
+    public void rebake(BlockEntity blockEntity) {
+        Section section = ((Bakeable) blockEntity).voltum$section();
+        if (section != null) {
+            markDirty(section);
         }
     }
 
@@ -1003,37 +1417,35 @@ public final class BakedBlocks {
 
     public void tick() {
         tick++;
-        if (tick % CHECK_INTERVAL != 0) {
-            return;
-        }
         Minecraft minecraft = Minecraft.getInstance();
         if (level != minecraft.level) {
             clear();
+            level = minecraft.level;
             return;
         }
-        boolean filtering = minecraft.isTextFilteringEnabled();
-        boolean unicode = minecraft.options.forceUnicodeFont().get();
-        if (filtering != textFiltering || unicode != unicodeFont) {
-            textFiltering = filtering;
-            unicodeFont = unicode;
-            clear(Kind.SIGN);
+        int phase = tick & CHECK_INTERVAL - 1;
+        int lightPhase = tick / CHECK_INTERVAL & LIGHT_INTERVAL - 1;
+        if (phase == 0) {
+            boolean filtering = minecraft.isTextFilteringEnabled();
+            boolean unicode = minecraft.options.forceUnicodeFont().get();
+            if (filtering != textFiltering || unicode != unicodeFont) {
+                textFiltering = filtering;
+                unicodeFont = unicode;
+                clear(Kind.SIGN);
+            }
         }
         for (Long2ObjectOpenHashMap<Section> map : sections) {
             if (map.isEmpty()) {
                 continue;
             }
             for (Section section : map.values()) {
-                if (!section.baked) {
-                    continue;
-                }
-                for (int i = 0; i < section.members.size(); i++) {
-                    if (!unchanged(section, i)) {
-                        markDirty(section);
-                        break;
-                    }
+                if (section.baked && section.phase == phase && stale(section, section.lightPhase == lightPhase)) {
+                    markDirty(section);
                 }
             }
-            map.values().removeIf(section -> !section.baked && section.cooldownUntil < tick);
+            if (phase == 0) {
+                map.values().removeIf(section -> !section.baked && !section.building && section.cooldownUntil < tick && !pending[section.kind.ordinal()].contains(section.key));
+            }
         }
     }
 
@@ -1041,6 +1453,8 @@ public final class BakedBlocks {
         for (Kind kind : Kind.ALL) {
             clear(kind);
         }
+        dirty.clear();
+        SodiumBlockEntities.clear();
     }
 
     public void clear(Kind kind) {
@@ -1088,7 +1502,7 @@ public final class BakedBlocks {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private InvocationHandler recordingHandler() {
         return (proxy, method, args) -> {
-            if (method.isDefault()) {
+            if (method.isDefault() && !method.getName().equals("submitBlockModel")) {
                 return InvocationHandler.invokeDefault(proxy, method, args);
             }
             return switch (method.getName()) {
@@ -1145,6 +1559,49 @@ public final class BakedBlocks {
                     //#endif
                     yield null;
                 }
+                //#if MC >= 26.1
+                case "submitBlockModel" -> {
+                    if (args.length == 9) {
+                        int[] ids = section().shaders ? IrisCompat.ids() : null;
+                        IrisCompat.ids(ids == null ? null : new int[3]);
+                        try {
+                            recordBlockModel(section(), ((PoseStack) args[0]).last(), (Function<ChunkSectionLayer, RenderType>) args[1],
+                                    (List<BlockStateModelPart>) args[3], (MeshView) args[4], (int[]) args[5], (int) args[6], (int) args[7]);
+                        } finally {
+                            IrisCompat.ids(ids);
+                        }
+                    } else {
+                        recordBlockModel(section(), ((PoseStack) args[0]).last(), layer -> (RenderType) args[1], (List<BlockStateModelPart>) args[2], null, (int[]) args[3],
+                                (int) args[4], (int) args[5]);
+                    }
+                    yield null;
+                }
+                //#else
+                case "submitBlock" -> {
+                    BlockState state = (BlockState) args[1];
+                    int[] ids = section().shaders ? IrisCompat.ids() : null;
+                    IrisCompat.ids(ids == null ? null : new int[3]);
+                    try {
+                        Minecraft.getInstance().getBlockRenderer().renderSingleBlock(state, (PoseStack) args[0], section()::recorder, (int) args[2], (int) args[3]);
+                    } finally {
+                        IrisCompat.ids(ids);
+                    }
+                    //#if MC >= 1.21.11
+                    Minecraft.getInstance().getModelManager().specialBlockModelRenderer()
+                    //#else
+                    Minecraft.getInstance().getModelManager().specialBlockModelRenderer().get()
+                    //#endif
+                            .renderByBlock(state.getBlock(), ItemDisplayContext.NONE, (PoseStack) args[0], (SubmitNodeCollector) proxy, (int) args[2], (int) args[3], (int) args[4]);
+                    yield null;
+                }
+                //#endif
+                //#if MC >= 26.3
+                case "submitTextBackground" -> {
+                    TextRecorder glyphs = new TextRecorder(section(), new Matrix4f(((PoseStack) args[0]).last().pose()), (int) args[7], (Font.DisplayMode) args[6], false);
+                    glyphs.acceptRenderable(Minecraft.getInstance().font.prepareBackground((float) args[1], (float) args[2], (float) args[3], (float) args[4], (int) args[5]));
+                    yield null;
+                }
+                //#endif
                 case "submitCustomGeometry" -> {
                     VertexConsumer recorder = section().recorder((RenderType) args[1]);
                     ((SubmitNodeCollector.CustomGeometryRenderer) args[2]).render(((PoseStack) args[0]).last(), recorder);
@@ -1227,6 +1684,62 @@ public final class BakedBlocks {
             section.recorder(type).putBakedQuad(pose, quad, instance);
         }
         //#endif
+    }
+
+    private static final Direction[] DIRECTIONS = Direction.values();
+
+    private static void recordBlockModel(Section section, PoseStack.Pose pose, Function<ChunkSectionLayer, RenderType> types, List<BlockStateModelPart> parts,
+                                         MeshView mesh, int[] tints, int light, int overlay) {
+        QuadInstance instance = new QuadInstance();
+        instance.setLightCoords(light);
+        instance.setOverlayCoords(overlay);
+        for (BlockStateModelPart part : parts) {
+            for (Direction direction : DIRECTIONS) {
+                for (BakedQuad quad : part.getQuads(direction)) {
+                    recordQuad(section, pose, types, quad, instance, tints);
+                }
+            }
+            for (BakedQuad quad : part.getQuads(null)) {
+                recordQuad(section, pose, types, quad, instance, tints);
+            }
+        }
+        if (mesh != null) {
+            Vector3f position = new Vector3f();
+            Vector3f normal = new Vector3f();
+            mesh.forEach(quad -> recordQuad(section, pose, types, quad, tints, light, overlay, position, normal));
+        }
+    }
+
+    private static void recordQuad(Section section, PoseStack.Pose pose, Function<ChunkSectionLayer, RenderType> types, BakedQuad quad, QuadInstance instance, int[] tints) {
+        RenderType type = types.apply(quad.materialInfo().layer());
+        if (type != null) {
+            instance.setColor(tint(tints, quad.materialInfo()));
+            section.recorder(type).putBakedQuad(pose, quad, instance);
+        }
+    }
+
+    private static void recordQuad(Section section, PoseStack.Pose pose, Function<ChunkSectionLayer, RenderType> types, QuadView quad, int[] tints, int light, int overlay,
+                                   Vector3f position, Vector3f normal) {
+        RenderType type = types.apply(quad.chunkLayer());
+        if (type == null) {
+            return;
+        }
+        VertexConsumer consumer = section.recorder(type);
+        int layer = quad.tintIndex();
+        int tint = layer >= 0 && layer < tints.length ? tints[layer] : -1;
+        for (int i = 0; i < 4; i++) {
+            pose.pose().transformPosition(quad.x(i), quad.y(i), quad.z(i), position);
+            if (quad.hasNormal(i)) {
+                quad.copyNormal(i, normal);
+            } else {
+                normal.set(quad.faceNormal());
+            }
+            pose.transformNormal(normal, normal);
+            int lightmap = quad.lightmap(i);
+            int coords = quad.emissive() ? 0xF000F0 : Math.max(lightmap & 0xFFFF, light & 0xFFFF) | Math.max(lightmap >>> 16, light >>> 16) << 16;
+            consumer.addVertex(position.x(), position.y(), position.z(), ARGB.multiply(quad.color(i), tint), quad.u(i), quad.v(i), overlay, coords, normal.x(), normal.y(),
+                    normal.z());
+        }
     }
 
     private static int tint(int[] tints, BakedQuad.MaterialInfo material) {

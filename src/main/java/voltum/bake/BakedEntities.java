@@ -13,12 +13,14 @@ import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.state.ArmorStandRenderState;
+import net.minecraft.client.renderer.entity.state.DisplayEntityRenderState;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
-import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.core.Rotations;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Style;
+import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.decoration.ArmorStand;
@@ -34,12 +36,14 @@ import voltum.VoltumConfig;
 import voltum.atlas.HeadAtlas;
 import voltum.render.Cameras;
 import voltum.render.IrisCompat;
+import voltum.render.Occlusion;
 import voltum.render.Shaders;
 import voltum.render.VertexRecorder;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 //#if MC >= 1.21.9
 import net.minecraft.client.gui.components.debug.DebugScreenEntries;
 import net.minecraft.client.renderer.SubmitNodeCollector;
@@ -49,6 +53,10 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 //#elif MC >= 1.21.9
 import net.minecraft.client.renderer.state.CameraRenderState;
 //#endif
+//#if MC >= 26.3
+import net.minecraft.client.renderer.entity.state.CushionRenderState;
+import net.minecraft.world.entity.decoration.Cushion;
+//#endif
 
 public final class BakedEntities {
 
@@ -56,45 +64,101 @@ public final class BakedEntities {
 
     private static final int STABLE_TICKS = 20;
     private static final int REJECT_TICKS = 100;
+    private static final int CALM_TICKS = 600;
+    private static final int MAX_STRIKES = 5;
     private static final int REBUILDS_PER_FRAME = 8;
-    private static final long REBUILD_NANOS = 2000000L;
+    private static final long MIN_REBUILD_NANOS = 500000L;
+    private static final double STAND_MARGIN = 0.75;
+    private static final double MARGIN = 0.0625;
     private static final EquipmentSlot[] SLOTS = EquipmentSlot.values();
+    private static final boolean[] NONE = new boolean[0];
+    private static final Optional<Boolean> FOUND = Optional.of(Boolean.TRUE);
+    private static final byte SEE_THROUGH = 2;
 
     private final Long2ObjectOpenHashMap<BakedBlocks.Section> sections = new Long2ObjectOpenHashMap<>();
     private final LongLinkedOpenHashSet pending = new LongLinkedOpenHashSet();
-    private final Reference2ObjectOpenHashMap<ArmorStand, Member> members = new Reference2ObjectOpenHashMap<>();
-    private final Long2ObjectOpenHashMap<List<ArmorStand>> stands = new Long2ObjectOpenHashMap<>();
-    private final PoseStack poseStack = new PoseStack();
+    private final Reference2ObjectOpenHashMap<Entity, Member> members = new Reference2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<List<Entity>> tracked = new Long2ObjectOpenHashMap<>();
+    private PoseStack poseStack = new PoseStack();
     private ClientLevel level;
     private int atlasGeneration;
     private int tick;
     private int frame;
     private int rebuilds;
+    private int occludedSections;
+    private final int[] drawStats = new int[4];
+    private final float[] bounds = new float[6];
     private boolean shaders;
     private Frustum frustum;
 
     private static final class Member {
         long fingerprint;
+        int light;
         int stableSince;
         int rejectedUntil = Integer.MIN_VALUE;
+        int strikes;
+        int lastChange = -CALM_TICKS;
         BakedBlocks.Section section;
+
+        int stableTicks() {
+            return STABLE_TICKS << Math.max(0, strikes - 1);
+        }
     }
 
     private BakedEntities() {
     }
 
     public static boolean enabled() {
-        return VoltumConfig.entitiesEnabled && VoltumConfig.standBake && (!Shaders.active() || IrisCompat.entityPhase());
+        return VoltumConfig.entitiesEnabled && (VoltumConfig.standBake || cushions() || VoltumConfig.blockDisplayBake || VoltumConfig.textDisplayBake) && (!Shaders.active() || IrisCompat.entityPhase());
+    }
+
+    private static boolean cushions() {
+        //#if MC >= 26.3
+        return VoltumConfig.cushionBake;
+        //#else
+        return false;
+        //#endif
+    }
+
+    private static boolean bakes(Entity entity) {
+        if (entity instanceof ArmorStand) {
+            return VoltumConfig.standBake;
+        }
+        if (entity instanceof Display.BlockDisplay) {
+            return VoltumConfig.blockDisplayBake;
+        }
+        if (entity instanceof Display.TextDisplay) {
+            return VoltumConfig.textDisplayBake && !Shaders.active();
+        }
+        //#if MC >= 26.3
+        if (entity instanceof Cushion) {
+            return VoltumConfig.cushionBake;
+        }
+        //#endif
+        return false;
     }
 
     public int bakedCount() {
+        return bakedCount(Entity.class);
+    }
+
+    public int bakedCount(Class<? extends Entity> type) {
         int count = 0;
-        for (Member member : members.values()) {
-            if (member.section != null && member.section.baked) {
+        for (var entry : members.reference2ObjectEntrySet()) {
+            Member member = entry.getValue();
+            if (member.section != null && member.section.baked && type.isInstance(entry.getKey())) {
                 count++;
             }
         }
         return count;
+    }
+
+    public int occludedSections() {
+        return occludedSections;
+    }
+
+    public int[] drawStats() {
+        return drawStats.clone();
     }
 
     public static void flushSolid() {
@@ -131,51 +195,79 @@ public final class BakedEntities {
             }
         }
         tick++;
-        for (List<ArmorStand> list : stands.values()) {
+        for (List<Entity> list : tracked.values()) {
             list.clear();
         }
         EntityRenderDispatcher dispatcher = minecraft.getEntityRenderDispatcher();
         for (Entity entity : level.entitiesForRendering()) {
-            if (!(entity instanceof ArmorStand stand)) {
+            if (!bakes(entity)) {
                 continue;
             }
-            long key = SectionPos.asLong(stand.blockPosition());
-            stands.computeIfAbsent(key, k -> new ArrayList<>()).add(stand);
-            Member member = members.get(stand);
-            if (member == null) {
+            long key = SectionPos.asLong(entity.blockPosition());
+            tracked.computeIfAbsent(key, k -> new ArrayList<>()).add(entity);
+            Member member = members.get(entity);
+            boolean created = member == null;
+            if (created) {
                 member = new Member();
                 member.stableSince = tick;
-                members.put(stand, member);
+                members.put(entity, member);
             }
-            long fingerprint = fingerprint(stand, dispatcher);
-            if (fingerprint != member.fingerprint) {
+            long fingerprint = fingerprint(entity, dispatcher);
+            boolean changed = fingerprint != member.fingerprint;
+            if (created || changed || (tick + entity.getId() & 3) == 0) {
+                int light = dispatcher.getPackedLightCoords(entity, 1.0F);
+                changed |= light != member.light;
+                member.light = light;
+            }
+            if (changed) {
                 member.fingerprint = fingerprint;
                 member.stableSince = tick;
                 if (member.section != null) {
+                    member.strikes = tick - member.lastChange > CALM_TICKS ? 0 : Math.min(member.strikes + 1, MAX_STRIKES);
+                    member.lastChange = tick;
                     unbake(member.section);
                 }
-            } else if (member.section == null && tick - member.stableSince >= STABLE_TICKS && tick >= member.rejectedUntil && candidate(stand)) {
+            } else if (member.section == null && tick - member.stableSince >= member.stableTicks() && tick >= member.rejectedUntil && candidate(entity, dispatcher)
+                    && joins(entity, member, dispatcher, key)) {
                 pending.add(key);
             }
         }
         var iterator = members.reference2ObjectEntrySet().fastIterator();
         while (iterator.hasNext()) {
             var entry = iterator.next();
-            ArmorStand stand = entry.getKey();
-            if (stand.isRemoved() || stand.level() != level) {
+            Entity entity = entry.getKey();
+            if (entity.isRemoved() || entity.level() != level) {
                 if (entry.getValue().section != null) {
                     unbake(entry.getValue().section);
                 }
                 iterator.remove();
             }
         }
-        stands.values().removeIf(List::isEmpty);
+        tracked.values().removeIf(List::isEmpty);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private boolean joins(Entity entity, Member member, EntityRenderDispatcher dispatcher, long key) {
+        BakedBlocks.Section section = sections.get(key);
+        if (section == null || !section.baked) {
+            return true;
+        }
+        try {
+            EntityRenderer renderer = dispatcher.getRenderer(entity);
+            if (bakeable(entity, renderer.createRenderState(entity, 1.0F))) {
+                return true;
+            }
+            member.rejectedUntil = tick + REJECT_TICKS;
+        } catch (RuntimeException e) {
+            member.rejectedUntil = Integer.MAX_VALUE;
+        }
+        return false;
     }
 
     public void beginFrame() {
         frame++;
         int budget = REBUILDS_PER_FRAME;
-        long deadline = System.nanoTime() + REBUILD_NANOS;
+        long deadline = Math.max(BakedBlocks.INSTANCE.bakeDeadline(), System.nanoTime() + MIN_REBUILD_NANOS);
         while (budget-- > 0 && !pending.isEmpty()) {
             rebuild(pending.removeFirstLong());
             if (System.nanoTime() > deadline) {
@@ -184,11 +276,12 @@ public final class BakedEntities {
         }
     }
 
+    public boolean isBaked(Entity entity) {
+        return baked(entity) != null;
+    }
+
     private BakedBlocks.Section baked(Entity entity) {
-        if (!(entity instanceof ArmorStand stand)) {
-            return null;
-        }
-        Member member = members.get(stand);
+        Member member = members.get(entity);
         return member == null || member.section == null || !member.section.baked ? null : member.section;
     }
 
@@ -210,7 +303,7 @@ public final class BakedEntities {
             this.frustum = frustum;
             if (section.replayedFrame != frame) {
                 section.replayedFrame = frame;
-                section.drawn = !hitboxes() && inRange(section, Cameras.position());
+                section.drawn = !hitboxes();
             }
             return section.drawn ? 1 : 0;
         }
@@ -229,11 +322,15 @@ public final class BakedEntities {
     }
 
     private static AABB box(BakedBlocks.Section section) {
-        return new AABB(section.minX, section.minY, section.minZ, section.maxX, section.maxY, section.maxZ);
+        AABB box = section.bounds;
+        if (box == null) {
+            box = section.bounds = new AABB(section.minX, section.minY, section.minZ, section.maxX, section.maxY, section.maxZ);
+        }
+        return box;
     }
 
     private BakedBlocks.Section shadowSection(Entity entity) {
-        if (!Shaders.shadowPass() || !(entity instanceof ArmorStand)) {
+        if (!Shaders.shadowPass()) {
             return null;
         }
         BakedBlocks.Section section = baked(entity);
@@ -242,6 +339,40 @@ public final class BakedEntities {
         }
         section.shadowTrigger = null;
         return section;
+    }
+
+    private static boolean[] mask(BakedBlocks.Section section, Vec3 camera) {
+        List<Entity> entities = section.entities;
+        int count = entities.size();
+        if (section.inRange.length < count) {
+            section.inRange = new boolean[count];
+        }
+        boolean[] mask = section.inRange;
+        boolean all = true;
+        boolean any = false;
+        for (int i = 0; i < count; i++) {
+            boolean in = entities.get(i).shouldRender(camera.x, camera.y, camera.z);
+            mask[i] = in;
+            all &= in;
+            any |= in;
+        }
+        return all ? null : any ? mask : NONE;
+    }
+
+    private boolean occluded(BakedBlocks.Section section) {
+        if (!VoltumConfig.entityOcclusionActive() || !Occlusion.active()) {
+            return false;
+        }
+        int generation = Occlusion.generation();
+        if (section.occlusionGeneration == generation) {
+            return section.occluded;
+        }
+        boolean hidden = Occlusion.sectionHidden(section.minX, section.minY, section.minZ, section.maxX, section.maxY, section.maxZ);
+        if (Occlusion.settled()) {
+            section.occlusionGeneration = generation;
+            section.occluded = hidden;
+        }
+        return hidden;
     }
 
     //#if MC >= 1.21.9
@@ -254,21 +385,40 @@ public final class BakedEntities {
         }
         Vec3 camera = Cameras.position();
         long gameTime = level.getGameTime();
+        int occluded = 0;
+        int[] stats = drawStats;
+        java.util.Arrays.fill(stats, 0);
         for (BakedBlocks.Section section : sections.values()) {
-            if (!section.baked || section.replayedFrame != frame || !section.drawn || frustum != null && !frustum.isVisible(box(section))) {
+            stats[0]++;
+            if (!section.baked || section.replayedFrame != frame || !section.drawn) {
                 continue;
             }
+            stats[1]++;
+            if (frustum != null && !frustum.isVisible(box(section))) {
+                continue;
+            }
+            stats[2]++;
+            if (occluded(section)) {
+                occluded++;
+                continue;
+            }
+            boolean[] mask = mask(section, camera);
+            if (mask == NONE) {
+                continue;
+            }
+            stats[3]++;
             poseStack.pushPose();
             poseStack.translate(section.originX - camera.x, section.originY - camera.y, section.originZ - camera.z);
-            if (!SectionMesh.queue(section, poseStack.last(), 0.0F, 0.0F, 0.0F, gameTime, 0.0F)) {
+            if (!SectionMesh.queue(section, poseStack.last(), 0.0F, 0.0F, 0.0F, gameTime, 0.0F, mask)) {
                 //#if MC >= 1.21.9
-                submit(section, poseStack, out, 0.0F, 0.0F, 0.0F);
+                submit(section, poseStack, out, 0.0F, 0.0F, 0.0F, mask);
                 //#else
-                replay(section, poseStack.last(), buffers, 0.0F, 0.0F, 0.0F);
+                replay(section, poseStack.last(), buffers, 0.0F, 0.0F, 0.0F, mask);
                 //#endif
             }
             poseStack.popPose();
         }
+        occludedSections = occluded;
     }
 
     //#if MC >= 1.21.9
@@ -296,24 +446,29 @@ public final class BakedEntities {
         if (!section.baked) {
             return true;
         }
+        boolean[] mask = mask(section, Cameras.position());
+        if (mask == NONE) {
+            return true;
+        }
         poseStack.pushPose();
         poseStack.translate(dx, dy, dz);
         float ox = (float) (section.originX - baked.x);
         float oy = (float) (section.originY - baked.y);
         float oz = (float) (section.originZ - baked.z);
-        if (!SectionMesh.queue(section, poseStack.last(), ox, oy, oz, level.getGameTime(), 0.0F)) {
-            submit(section, poseStack, out, ox, oy, oz);
+        if (!SectionMesh.queue(section, poseStack.last(), ox, oy, oz, level.getGameTime(), 0.0F, mask)) {
+            submit(section, poseStack, out, ox, oy, oz, mask);
         }
         poseStack.popPose();
         return true;
     }
 
-    private static void submit(BakedBlocks.Section section, PoseStack poseStack, SubmitNodeCollector out, float ox, float oy, float oz) {
+    private static void submit(BakedBlocks.Section section, PoseStack poseStack, SubmitNodeCollector out, float ox, float oy, float oz, boolean[] mask) {
+        boolean[] members = mask == null ? null : mask.clone();
         for (BakedBlocks.Group group : section.groups) {
             for (Map.Entry<RenderType, VertexRecorder> layer : group.layers.entrySet()) {
                 VertexRecorder recorder = layer.getValue();
                 if (!recorder.data.isEmpty()) {
-                    out.submitCustomGeometry(poseStack, layer.getKey(), (pose, consumer) -> replay(recorder, pose, consumer, ox, oy, oz));
+                    out.submitCustomGeometry(poseStack, layer.getKey(), (pose, consumer) -> replay(recorder, pose, consumer, ox, oy, oz, members));
                 }
             }
         }
@@ -324,12 +479,16 @@ public final class BakedEntities {
         if (section == null) {
             return false;
         }
+        boolean[] mask = mask(section, Cameras.position());
+        if (mask == NONE) {
+            return true;
+        }
         poseStack.pushPose();
         poseStack.translate(dx, dy, dz);
         float ox = (float) (section.originX - entity.getX());
         float oy = (float) (section.originY - entity.getY());
         float oz = (float) (section.originZ - entity.getZ());
-        if (SectionMesh.queue(section, poseStack.last(), ox, oy, oz, level.getGameTime(), 0.0F)) {
+        if (SectionMesh.queue(section, poseStack.last(), ox, oy, oz, level.getGameTime(), 0.0F, mask)) {
             SectionMesh.insideEntities = true;
             try {
                 SectionMesh.flush(false);
@@ -338,13 +497,13 @@ public final class BakedEntities {
                 SectionMesh.insideEntities = false;
             }
         } else {
-            replay(section, poseStack.last(), buffers, ox, oy, oz);
+            replay(section, poseStack.last(), buffers, ox, oy, oz, mask);
         }
         poseStack.popPose();
         return true;
     }
 
-    private static void replay(BakedBlocks.Section section, PoseStack.Pose pose, MultiBufferSource buffers, float ox, float oy, float oz) {
+    private static void replay(BakedBlocks.Section section, PoseStack.Pose pose, MultiBufferSource buffers, float ox, float oy, float oz, boolean[] mask) {
         for (BakedBlocks.Group group : section.groups) {
             if (section.shaders) {
                 IrisCompat.setIds(group.id);
@@ -352,7 +511,7 @@ public final class BakedEntities {
             for (Map.Entry<RenderType, VertexRecorder> layer : group.layers.entrySet()) {
                 VertexRecorder recorder = layer.getValue();
                 if (!recorder.data.isEmpty()) {
-                    replay(recorder, pose, buffers.getBuffer(layer.getKey()), ox, oy, oz);
+                    replay(recorder, pose, buffers.getBuffer(layer.getKey()), ox, oy, oz, mask);
                 }
             }
         }
@@ -362,37 +521,85 @@ public final class BakedEntities {
     }
     //#endif
 
-    private static void replay(VertexRecorder recorder, PoseStack.Pose pose, VertexConsumer out, float ox, float oy, float oz) {
+    private static void replay(VertexRecorder recorder, PoseStack.Pose pose, VertexConsumer out, float ox, float oy, float oz, boolean[] mask) {
         Matrix4f matrix = pose.pose();
-        if ((matrix.properties() & Matrix4fc.PROPERTY_TRANSLATION) != 0) {
+        boolean translation = (matrix.properties() & Matrix4fc.PROPERTY_TRANSLATION) != 0;
+        if (mask != null) {
+            if (translation) {
+                recorder.replay(out, mask, null, null, ox + matrix.m30(), oy + matrix.m31(), oz + matrix.m32());
+            } else {
+                recorder.replay(out, mask, matrix, pose.normal(), ox, oy, oz);
+            }
+        } else if (translation) {
             recorder.replay(out, ox + matrix.m30(), oy + matrix.m31(), oz + matrix.m32());
         } else {
             recorder.replay(out, matrix, pose.normal(), ox, oy, oz);
         }
     }
 
-    private static boolean inRange(BakedBlocks.Section section, Vec3 camera) {
-        double dx = Math.max(Math.abs(section.minX - camera.x), Math.abs(section.maxX - camera.x));
-        double dy = Math.max(Math.abs(section.minY - camera.y), Math.abs(section.maxY - camera.y));
-        double dz = Math.max(Math.abs(section.minZ - camera.z), Math.abs(section.maxZ - camera.z));
-        double limit = section.viewDistance * Entity.getViewScale();
-        return dx * dx + dy * dy + dz * dz < limit * limit;
+    private static boolean nameShown(Entity entity, EntityRenderDispatcher dispatcher) {
+        return entity.hasCustomName() && (entity.isCustomNameVisible() || entity == dispatcher.crosshairPickEntity);
     }
 
-    private boolean candidate(ArmorStand stand) {
-        return !stand.hasCustomName() && !stand.isCurrentlyGlowing() && !stand.displayFireAnimation() && !stand.isFullyFrozen() && stand.hurtTime == 0
-                && stand.level().getGameTime() - stand.lastHit > 10 && !stand.isPassenger() && !stand.isVehicle();
+    private static boolean candidate(Entity entity, EntityRenderDispatcher dispatcher) {
+        if (nameShown(entity, dispatcher) || entity.isCurrentlyGlowing() || entity.displayFireAnimation() || entity.isPassenger()) {
+            return false;
+        }
+        if (entity instanceof ArmorStand stand) {
+            return !stand.isFullyFrozen() && stand.hurtTime == 0 && stand.level().getGameTime() - stand.lastHit > 10 && !stand.isVehicle();
+        }
+        if (entity instanceof Display display) {
+            return display(display);
+        }
+        return true;
     }
 
-    private static long fingerprint(ArmorStand stand, EntityRenderDispatcher dispatcher) {
-        long h = Double.doubleToLongBits(stand.getX());
-        h = h * 31 + Double.doubleToLongBits(stand.getY());
-        h = h * 31 + Double.doubleToLongBits(stand.getZ());
-        h = h * 31 + Double.doubleToLongBits(stand.xOld);
-        h = h * 31 + Double.doubleToLongBits(stand.yOld);
-        h = h * 31 + Double.doubleToLongBits(stand.zOld);
-        h = h * 31 + Float.floatToIntBits(stand.getYRot());
-        h = h * 31 + Float.floatToIntBits(stand.yRotO);
+    private static boolean display(Display display) {
+        Display.RenderState state = display.renderState();
+        if (state == null || state.billboardConstraints() != Display.BillboardConstraints.FIXED || shadow(display, state)) {
+            return false;
+        }
+        if (display instanceof Display.TextDisplay text) {
+            Display.TextDisplay.TextRenderState textState = text.textRenderState();
+            return textState != null && (textState.flags() & SEE_THROUGH) == 0
+                    && textState.text().<Boolean>visit((style, string) -> style.isObfuscated() ? FOUND : Optional.empty(), Style.EMPTY).isEmpty();
+        }
+        return true;
+    }
+
+    private static boolean shadow(Display display, Display.RenderState state) {
+        float progress = display.calculateInterpolationProgress(1.0F);
+        return state.shadowRadius().get(progress) > 0.0F && state.shadowStrength().get(progress) > 0.0F && Minecraft.getInstance().options.entityShadows().get();
+    }
+
+    private static long fingerprint(Entity entity, EntityRenderDispatcher dispatcher) {
+        long h = Double.doubleToLongBits(entity.getX());
+        h = h * 31 + Double.doubleToLongBits(entity.getY());
+        h = h * 31 + Double.doubleToLongBits(entity.getZ());
+        h = h * 31 + Double.doubleToLongBits(entity.xOld);
+        h = h * 31 + Double.doubleToLongBits(entity.yOld);
+        h = h * 31 + Double.doubleToLongBits(entity.zOld);
+        h = h * 31 + Float.floatToIntBits(entity.getYRot());
+        h = h * 31 + Float.floatToIntBits(entity.yRotO);
+        int flags = (entity.isInvisible() ? 1 : 0) | (entity.isCurrentlyGlowing() ? 2 : 0) | (entity.displayFireAnimation() ? 4 : 0)
+                | (entity.hasCustomName() ? 8 : 0) | (entity.isCustomNameVisible() ? 16 : 0) | (nameShown(entity, dispatcher) ? 32 : 0)
+                | (entity.isPassenger() ? 64 : 0) | (Minecraft.getInstance().player != null && entity.isInvisibleTo(Minecraft.getInstance().player) ? 128 : 0);
+        h = h * 31 + flags;
+        if (entity instanceof ArmorStand stand) {
+            return stand(h, stand);
+        }
+        if (entity instanceof Display display) {
+            return display(h, display);
+        }
+        //#if MC >= 26.3
+        if (entity instanceof Cushion cushion) {
+            h = h * 31 + cushion.getColor().ordinal();
+        }
+        //#endif
+        return h;
+    }
+
+    private static long stand(long h, ArmorStand stand) {
         h = h * 31 + Float.floatToIntBits(stand.yBodyRot);
         h = h * 31 + Float.floatToIntBits(stand.yBodyRotO);
         h = h * 31 + Float.floatToIntBits(stand.getScale());
@@ -403,19 +610,33 @@ public final class BakedEntities {
         h = rotations(h, stand.getLeftLegPose());
         h = rotations(h, stand.getRightLegPose());
         int flags = (stand.isSmall() ? 1 : 0) | (stand.showArms() ? 2 : 0) | (stand.showBasePlate() ? 4 : 0) | (stand.isMarker() ? 8 : 0)
-                | (stand.isInvisible() ? 16 : 0) | (stand.isCurrentlyGlowing() ? 32 : 0) | (stand.displayFireAnimation() ? 64 : 0)
-                | (stand.isFullyFrozen() ? 128 : 0) | (stand.hasCustomName() ? 256 : 0) | (stand.hurtTime > 0 ? 512 : 0)
-                | (Minecraft.getInstance().player != null && stand.isInvisibleTo(Minecraft.getInstance().player) ? 1024 : 0);
+                | (stand.isFullyFrozen() ? 16 : 0) | (stand.hurtTime > 0 ? 32 : 0) | (stand.isVehicle() ? 64 : 0);
         h = h * 31 + flags;
         for (EquipmentSlot slot : SLOTS) {
             ItemStack item = stand.getItemBySlot(slot);
             h = h * 31 + System.identityHashCode(item);
             h = h * 31 + item.getCount();
         }
-        h = h * 31 + dispatcher.getPackedLightCoords(stand, 1.0F);
         long sinceHit = stand.level().getGameTime() - stand.lastHit;
         if (sinceHit >= 0 && sinceHit <= 10) {
             h = h * 31 + stand.level().getGameTime();
+        }
+        return h;
+    }
+
+    private static long display(long h, Display display) {
+        Minecraft minecraft = Minecraft.getInstance();
+        h = h * 31 + Float.floatToIntBits(display.getXRot());
+        h = h * 31 + Float.floatToIntBits(display.xRotO);
+        h = h * 31 + System.identityHashCode(display.renderState());
+        h = h * 31 + Float.floatToIntBits(display.calculateInterpolationProgress(1.0F));
+        h = h * 31 + (minecraft.options.entityShadows().get() ? 1 : 0);
+        if (display instanceof Display.BlockDisplay block) {
+            h = h * 31 + System.identityHashCode(block.blockRenderState());
+        } else if (display instanceof Display.TextDisplay text) {
+            h = h * 31 + System.identityHashCode(text.textRenderState());
+            h = h * 31 + Float.floatToIntBits(minecraft.options.getBackgroundOpacity(0.25F));
+            h = h * 31 + (minecraft.options.forceUnicodeFont().get() ? 1 : 0);
         }
         return h;
     }
@@ -438,7 +659,7 @@ public final class BakedEntities {
         if (old != null) {
             unbake(old);
         }
-        List<ArmorStand> list = stands.get(key);
+        List<Entity> list = tracked.get(key);
         if (list == null || list.isEmpty() || level == null) {
             return;
         }
@@ -456,37 +677,39 @@ public final class BakedEntities {
         MultiBufferSource recorder = section::recorder;
         //#endif
         List<Member> baked = new ArrayList<>();
-        double viewDistance = Double.MAX_VALUE;
+        int outer = section.shaders ? IrisCompat.currentEntity() : 0;
         try {
-            for (ArmorStand stand : list) {
-                Member member = members.get(stand);
-                if (member == null || stand.isRemoved() || tick - member.stableSince < STABLE_TICKS || tick < member.rejectedUntil || !candidate(stand)) {
+            for (Entity entity : list) {
+                Member member = members.get(entity);
+                if (member == null || entity.isRemoved() || tick - member.stableSince < member.stableTicks() || tick < member.rejectedUntil || !candidate(entity, dispatcher)) {
                     continue;
                 }
-                EntityRenderer renderer = dispatcher.getRenderer(stand);
-                EntityRenderState state = renderer.createRenderState(stand, 1.0F);
-                if (!bakeable(stand, state)) {
+                EntityRenderer renderer = dispatcher.getRenderer(entity);
+                EntityRenderState state = renderer.createRenderState(entity, 1.0F);
+                if (!bakeable(entity, state)) {
                     member.rejectedUntil = tick + REJECT_TICKS;
                     continue;
                 }
                 int previous = section.shaders ? IrisCompat.currentEntity() : 0;
                 if (section.shaders) {
-                    IrisCompat.setEntity(IrisCompat.entityId(BuiltInRegistries.ENTITY_TYPE.getKey(stand.getType())));
+                    IrisCompat.setEntity(IrisCompat.entityId(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType())));
                 }
                 poseStack.pushPose();
                 //#if MC >= 1.21.9
-                BakedBlocks.INSTANCE.record(section, () -> dispatcher.submit(state, cameraState, stand.getX() - section.originX, stand.getY() - section.originY,
-                        stand.getZ() - section.originZ, poseStack, BakedBlocks.INSTANCE.collector));
+                BakedBlocks.INSTANCE.record(section, () -> dispatcher.submit(state, cameraState, entity.getX() - section.originX, entity.getY() - section.originY,
+                        entity.getZ() - section.originZ, poseStack, BakedBlocks.INSTANCE.collector));
                 //#else
-                int light = dispatcher.getPackedLightCoords(stand, 1.0F);
-                dispatcher.render(stand, stand.getX() - section.originX, stand.getY() - section.originY, stand.getZ() - section.originZ, 1.0F, poseStack, recorder, light);
+                int light = dispatcher.getPackedLightCoords(entity, 1.0F);
+                dispatcher.render(entity, entity.getX() - section.originX, entity.getY() - section.originY, entity.getZ() - section.originZ, 1.0F, poseStack, recorder, light);
                 //#endif
                 poseStack.popPose();
                 if (section.shaders) {
                     IrisCompat.setEntity(previous);
                 }
                 baked.add(member);
-                AABB box = stand.getBoundingBox();
+                member.light = dispatcher.getPackedLightCoords(entity, 1.0F);
+                AABB box = entity instanceof Display ? drawnBox(section, entity) : entity.getBoundingBox().inflate(entity instanceof ArmorStand ? STAND_MARGIN : MARGIN);
+                section.entities.add(entity);
                 if (baked.size() == 1) {
                     section.minX = box.minX;
                     section.minY = box.minY;
@@ -502,13 +725,15 @@ public final class BakedEntities {
                     section.maxY = Math.max(section.maxY, box.maxY);
                     section.maxZ = Math.max(section.maxZ, box.maxZ);
                 }
-                double size = box.getSize();
-                viewDistance = Math.min(viewDistance, (Double.isNaN(size) ? 1.0 : size) * 4.0 * 64.0);
             }
         } catch (RuntimeException e) {
-            Voltum.LOGGER.warn("Could not bake the armor stands of a section, they are drawn the normal way", e);
-            for (ArmorStand stand : list) {
-                Member member = members.get(stand);
+            Voltum.LOGGER.warn("Could not bake the entities of a section, they are drawn the normal way", e);
+            poseStack = new PoseStack();
+            if (section.shaders) {
+                IrisCompat.setEntity(outer);
+            }
+            for (Entity entity : list) {
+                Member member = members.get(entity);
                 if (member != null) {
                     member.rejectedUntil = Integer.MAX_VALUE;
                 }
@@ -518,7 +743,6 @@ public final class BakedEntities {
         if (baked.isEmpty()) {
             return;
         }
-        section.viewDistance = viewDistance;
         section.baked = true;
         for (Member member : baked) {
             member.section = section;
@@ -526,7 +750,25 @@ public final class BakedEntities {
         sections.put(key, section);
     }
 
-    private static boolean bakeable(ArmorStand entity, EntityRenderState state) {
+    private AABB drawnBox(BakedBlocks.Section section, Entity entity) {
+        float[] box = bounds;
+        java.util.Arrays.fill(box, 0, 3, Float.POSITIVE_INFINITY);
+        java.util.Arrays.fill(box, 3, 6, Float.NEGATIVE_INFINITY);
+        int member = section.entities.size();
+        boolean any = false;
+        for (BakedBlocks.Group group : section.groups) {
+            for (VertexRecorder recorder : group.layers.values()) {
+                any |= recorder.bounds(member, box);
+            }
+        }
+        if (!any) {
+            return entity.getBoundingBox().inflate(MARGIN);
+        }
+        return new AABB(section.originX + box[0], section.originY + box[1], section.originZ + box[2], section.originX + box[3], section.originY + box[4],
+                section.originZ + box[5]).inflate(MARGIN);
+    }
+
+    private static boolean bakeable(Entity entity, EntityRenderState state) {
         if (state.nameTag != null || state.displayFireAnimation || hitboxes()) {
             return false;
         }
@@ -544,31 +786,25 @@ public final class BakedEntities {
             return false;
         }
         //#endif
-        if (!(state instanceof ArmorStandRenderState stand) || stand.wiggle < 5.0F && stand.wiggle >= 0.0F) {
+        //#if MC >= 26.3
+        if (entity instanceof Cushion) {
+            return state instanceof CushionRenderState;
+        }
+        //#endif
+        if (entity instanceof Display) {
+            return state instanceof DisplayEntityRenderState display && display.renderState != null && display.hasSubState();
+        }
+        if (!(entity instanceof ArmorStand) || !(state instanceof ArmorStandRenderState stand) || stand.wiggle < 5.0F && stand.wiggle >= 0.0F) {
             return false;
         }
-        //#if MC >= 1.21.6
-        //#if MC >= 1.21.11
-        return !animated(stand.headItem) && !animated(stand.rightHandItemState) && !animated(stand.leftHandItemState);
-        //#else
-        return !animated(stand.headItem) && !animated(stand.rightHandItem) && !animated(stand.leftHandItem);
-        //#endif
-        //#else
         for (EquipmentSlot slot : SLOTS) {
-            ItemStack item = entity.getItemBySlot(slot);
+            ItemStack item = ((ArmorStand) entity).getItemBySlot(slot);
             if (item.is(Items.COMPASS) || item.is(Items.RECOVERY_COMPASS) || item.is(Items.CLOCK)) {
                 return false;
             }
         }
         return true;
-        //#endif
     }
-
-    //#if MC >= 1.21.6
-    private static boolean animated(ItemStackRenderState item) {
-        return item != null && item.isAnimated();
-    }
-    //#endif
 
     private void unbake(BakedBlocks.Section section) {
         if (section.mesh != null) {
@@ -576,8 +812,9 @@ public final class BakedEntities {
             section.mesh = null;
         }
         section.baked = false;
-        for (Member member : members.values()) {
-            if (member.section == section) {
+        for (Entity entity : section.entities) {
+            Member member = members.get(entity);
+            if (member != null && member.section == section) {
                 member.section = null;
             }
         }
@@ -598,6 +835,6 @@ public final class BakedEntities {
         sections.clear();
         pending.clear();
         members.clear();
-        stands.clear();
+        tracked.clear();
     }
 }

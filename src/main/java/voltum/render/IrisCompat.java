@@ -33,6 +33,7 @@ public final class IrisCompat {
     private static MethodHandle getCurrentEntity;
     private static MethodHandle setCurrentItem;
     private static MethodHandle getCurrentItem;
+    private static MethodHandle getCurrentBlockEntity;
     private static MethodHandle entityIds;
     private static MethodHandle namespacedId;
     private static final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap ENTITY_CODES = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
@@ -88,6 +89,11 @@ public final class IrisCompat {
                     namespacedId = lookup.unreflectConstructor(Class.forName("net.irisshaders.iris.shaderpack.materialmap.NamespacedId").getConstructor(String.class, String.class));
                 } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
                     beginEntities = null;
+                }
+                try {
+                    getCurrentBlockEntity = lookup.unreflect(captured.getMethod("getCurrentRenderedBlockEntity"));
+                } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+                    getCurrentBlockEntity = null;
                 }
                 //#if MC >= 1.21.9
                 renderingBlockEntities = immediate.getField("isRenderingBEs");
@@ -206,13 +212,15 @@ public final class IrisCompat {
     public static int entityCode() {
         int entity;
         int item;
+        int blockEntity;
         try {
             entity = (int) getCurrentEntity.invoke(capturedState);
             item = (int) getCurrentItem.invoke(capturedState);
+            blockEntity = getCurrentBlockEntity == null ? 0 : (int) getCurrentBlockEntity.invoke(capturedState);
         } catch (Throwable e) {
             return -2;
         }
-        long key = (long) entity << 32 | item & 0xFFFFFFFFL;
+        long key = (long) (entity & 0xFFFF) << 48 | (long) (blockEntity & 0xFFFF) << 32 | item & 0xFFFFFFFFL;
         int code = ENTITY_CODES.getOrDefault(key, 0);
         if (code == 0) {
             ENTITY_GROUPS.add(key);
@@ -251,8 +259,8 @@ public final class IrisCompat {
         }
         long key = ENTITY_GROUPS.getLong(-2 - code);
         try {
-            setCurrentBlockEntity.invoke(capturedState, 0);
-            setCurrentEntity.invoke(capturedState, (int) (key >> 32));
+            setCurrentBlockEntity.invoke(capturedState, (int) (short) (key >> 32));
+            setCurrentEntity.invoke(capturedState, (int) (short) (key >> 48));
             setCurrentItem.invoke(capturedState, (int) key);
         } catch (Throwable ignored) {
         }
@@ -264,8 +272,30 @@ public final class IrisCompat {
             return;
         }
         try {
+            setCurrentBlockEntity.invoke(capturedState, 0);
             setCurrentEntity.invoke(capturedState, -1);
             setCurrentItem.invoke(capturedState, -1);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static int[] ids() {
+        try {
+            return new int[] {(int) getCurrentEntity.invoke(capturedState), getCurrentBlockEntity == null ? 0 : (int) getCurrentBlockEntity.invoke(capturedState),
+                    (int) getCurrentItem.invoke(capturedState)};
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    public static void ids(int[] ids) {
+        if (ids == null) {
+            return;
+        }
+        try {
+            setCurrentEntity.invoke(capturedState, ids[0]);
+            setCurrentBlockEntity.invoke(capturedState, ids[1]);
+            setCurrentItem.invoke(capturedState, ids[2]);
         } catch (Throwable ignored) {
         }
     }

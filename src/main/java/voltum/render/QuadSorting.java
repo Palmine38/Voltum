@@ -13,6 +13,19 @@ public final class QuadSorting {
     private static final int BITS = 11;
     private static final int BUCKETS = 1 << BITS;
     private static final Vector3f ORIGIN = new Vector3f();
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+
+    private static final class Scratch {
+        final int[] count = new int[BUCKETS];
+        int[] keys = new int[0];
+
+        int[] keys(int n) {
+            if (keys.length < n) {
+                keys = new int[Math.max(n, keys.length * 2)];
+            }
+            return keys;
+        }
+    }
 
     private QuadSorting() {
     }
@@ -23,16 +36,17 @@ public final class QuadSorting {
         if (n < MIN_QUADS) {
             return null;
         }
-        Vector3f scratch = new Vector3f();
-        int[] keys = new int[n];
+        Vector3f point = new Vector3f();
+        Scratch scratch = SCRATCH.get();
+        int[] keys = scratch.keys(n);
         for (int i = 0; i < n; i++) {
-            int bits = Float.floatToIntBits(ORIGIN.distanceSquared(points.get(i, scratch)));
+            int bits = Float.floatToIntBits(ORIGIN.distanceSquared(points.get(i, point)));
             if (bits < 0) {
                 return null;
             }
             keys[i] = Integer.MAX_VALUE - bits;
         }
-        return sort(keys);
+        return sort(keys, n, scratch.count);
     }
     //#else
     public static int[] byDistanceToOrigin(Vector3f[] points) {
@@ -40,7 +54,8 @@ public final class QuadSorting {
         if (n < MIN_QUADS) {
             return null;
         }
-        int[] keys = new int[n];
+        Scratch scratch = SCRATCH.get();
+        int[] keys = scratch.keys(n);
         for (int i = 0; i < n; i++) {
             int bits = Float.floatToIntBits(ORIGIN.distanceSquared(points[i]));
             if (bits < 0) {
@@ -48,18 +63,16 @@ public final class QuadSorting {
             }
             keys[i] = Integer.MAX_VALUE - bits;
         }
-        return sort(keys);
+        return sort(keys, n, scratch.count);
     }
     //#endif
 
-    private static int[] sort(int[] keys) {
-        int n = keys.length;
+    private static int[] sort(int[] keys, int n, int[] count) {
         int[] src = new int[n];
         for (int i = 0; i < n; i++) {
             src[i] = i;
         }
         int[] dst = new int[n];
-        int[] count = new int[BUCKETS];
         for (int shift = 0; shift < 31; shift += BITS) {
             Arrays.fill(count, 0);
             for (int i = 0; i < n; i++) {

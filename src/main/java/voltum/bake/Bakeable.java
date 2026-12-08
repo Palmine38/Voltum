@@ -9,4 +9,8 @@ public interface Bakeable {
     int voltum$retryTick();
 
     void voltum$setRetryTick(int tick);
+
+    Object voltum$sodiumCache();
+
+    void voltum$setSodiumCache(Object cache);
 }

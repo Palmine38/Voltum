@@ -9,12 +9,16 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.Vec3;
 
 public final class Occlusion {
 
     private static final int MAX_SLABS = 24;
     private static final int MAX_FOOTPRINT = 36;
+    private static final int MAX_SECTION_FOOTPRINT = 256;
     private static final byte VISIBLE = 1;
     private static final byte HIDDEN = 2;
     private static final long SETTLE_MILLIS = 1000L;
@@ -26,10 +30,12 @@ public final class Occlusion {
 
     private static final Long2IntOpenHashMap BLOCKS = new Long2IntOpenHashMap();
     private static final Long2IntOpenHashMap BOXES = new Long2IntOpenHashMap();
+    private static final Long2IntOpenHashMap PARTICLES = new Long2IntOpenHashMap();
     private static final BlockPos.MutableBlockPos POS = new BlockPos.MutableBlockPos();
     private static final double[] BOX = new double[6];
     private static final int[] CELL = new int[3];
     private static final int[] PROBE = new int[3];
+    private static final double[] INV = new double[4];
     private static final Long2LongOpenHashMap CHANGED = new Long2LongOpenHashMap();
 
     private static ClientLevel level;
@@ -39,13 +45,31 @@ public final class Occlusion {
     private static boolean enabled;
     private static boolean dirty;
     private static boolean unsettled;
+    private static boolean farChanged;
+    private static long farApplied;
     private static long now;
     private static long pruned;
     private static int budget;
-    private static long deadline;
+    private static long spent;
     private static int generation = 1;
+    private static boolean refused;
+    private static int footprint = MAX_FOOTPRINT;
+    private static double pUMin;
+    private static double pUMax;
+    private static double pVMin;
+    private static double pVMax;
+    private static LevelChunk chunk;
+    private static int chunkX;
+    private static int chunkZ;
+    private static LevelChunkSection section;
+    private static int sectionIndex;
+    private static final long[] STATS = new long[5];
 
     private Occlusion() {
+    }
+
+    public static long[] stats() {
+        return STATS.clone();
     }
 
     public static void beginFrame() {
@@ -56,13 +80,26 @@ public final class Occlusion {
             level = null;
             return;
         }
+        STATS[0]++;
+        STATS[2] += spent;
+        if (refused) {
+            STATS[3]++;
+            refused = false;
+        }
         long nanos = System.nanoTime();
         now = nanos / 1000000L;
         budget = TESTS_PER_FRAME;
-        deadline = nanos + NANOS_PER_FRAME;
+        spent = 0L;
+        if (farChanged && now - farApplied >= SETTLE_MILLIS) {
+            farChanged = false;
+            farApplied = now;
+            dirty = true;
+        }
         if (!CHANGED.isEmpty() && now - pruned >= PRUNE_MILLIS) {
             pruned = now;
-            CHANGED.values().removeIf(time -> now - time >= SETTLE_MILLIS);
+            if (CHANGED.values().removeIf(time -> now - time >= SETTLE_MILLIS)) {
+                dirty = true;
+            }
         }
         Vec3 camera = Cameras.position();
         int x = Mth.floor(camera.x);
@@ -75,9 +112,11 @@ public final class Occlusion {
         }
         if (x != cellX || y != cellY || z != cellZ || dirty) {
             generation++;
-            if (BLOCKS.size() + BOXES.size() > MAX_CACHED) {
+            STATS[4]++;
+            if (BLOCKS.size() + BOXES.size() + PARTICLES.size() > MAX_CACHED) {
                 BLOCKS.clear();
                 BOXES.clear();
+                PARTICLES.clear();
             }
             cellX = x;
             cellY = y;
@@ -90,8 +129,15 @@ public final class Occlusion {
         enabled = !level.getBlockState(POS.set(x, y, z)).isSolidRender();
     }
 
-    public static void blocksChanged(int x, int y, int z) {
+    public static void blockChanged(BlockPos pos, BlockState before, BlockState after) {
+        if (before.isSolidRender() == after.isSolidRender()) {
+            return;
+        }
+        int x = pos.getX() >> 4;
+        int y = pos.getY() >> 4;
+        int z = pos.getZ() >> 4;
         if (Math.abs(x - (cellX >> 4)) > NEAR_SECTIONS || Math.abs(y - (cellY >> 4)) > NEAR_SECTIONS || Math.abs(z - (cellZ >> 4)) > NEAR_SECTIONS) {
+            farChanged = true;
             return;
         }
         dirty = true;
@@ -102,6 +148,7 @@ public final class Occlusion {
         generation++;
         BLOCKS.clear();
         BOXES.clear();
+        PARTICLES.clear();
         CHANGED.clear();
     }
 
@@ -144,6 +191,25 @@ public final class Occlusion {
         return cached(BOXES, key, qx / 8.0, qy / 8.0, qz / 8.0, (qx + sx) / 8.0, (qy + sy) / 8.0, (qz + sz) / 8.0);
     }
 
+    public static boolean sectionHidden(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        unsettled = false;
+        if (!spend()) {
+            unsettled = true;
+            return false;
+        }
+        footprint = MAX_SECTION_FOOTPRINT;
+        byte result = test(minX, minY, minZ, maxX, maxY, maxZ);
+        footprint = MAX_FOOTPRINT;
+        return result == HIDDEN;
+    }
+
+    public static boolean particleHidden(double x, double y, double z) {
+        int bx = Mth.floor(x);
+        int by = Mth.floor(y);
+        int bz = Mth.floor(z);
+        return cached(PARTICLES, BlockPos.asLong(bx, by, bz), bx - 0.5, by - 0.5, bz - 0.5, bx + 1.5, by + 1.5, bz + 1.5);
+    }
+
     private static boolean cached(Long2IntOpenHashMap cache, long key, double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         int cached = cache.get(key);
         unsettled = false;
@@ -155,16 +221,18 @@ public final class Occlusion {
             return false;
         }
         byte result = test(minX, minY, minZ, maxX, maxY, maxZ);
-        cache.put(key, unsettled ? VISIBLE : generation << 2 | result);
+        cache.put(key, generation << 2 | (unsettled ? VISIBLE : result));
         return result == HIDDEN;
     }
 
     private static boolean spend() {
         if (budget <= 0) {
+            refused = true;
             return false;
         }
-        if ((budget & 15) == 0 && System.nanoTime() > deadline) {
+        if (spent > NANOS_PER_FRAME) {
             budget = 0;
+            refused = true;
             return false;
         }
         budget--;
@@ -172,18 +240,26 @@ public final class Occlusion {
     }
 
     private static byte test(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        long start = System.nanoTime();
+        STATS[1]++;
+        chunk = null;
+        section = null;
         BOX[0] = minX;
         BOX[1] = minY;
         BOX[2] = minZ;
         BOX[3] = maxX;
         BOX[4] = maxY;
         BOX[5] = maxZ;
+        byte result = VISIBLE;
         for (int axis = 0; axis < 3; axis++) {
             if (slabs(axis, CELL)) {
-                return HIDDEN;
+                result = HIDDEN;
+                unsettled = false;
+                break;
             }
         }
-        return VISIBLE;
+        spent += System.nanoTime() - start;
+        return result;
     }
 
     private static boolean slabs(int d, int[] cell) {
@@ -213,39 +289,83 @@ public final class Occlusion {
         }
         int u = (d + 1) % 3;
         int v = (d + 2) % 3;
+        int cu = cell[u];
+        int cv = cell[v];
+        double bu0 = BOX[u];
+        double bu1 = BOX[u + 3];
+        double bv0 = BOX[v];
+        double bv1 = BOX[v + 3];
+        INV[0] = 1.0 / (bMin - cMin);
+        INV[1] = 1.0 / (bMax - cMin);
+        INV[2] = 1.0 / (bMin - cMax);
+        INV[3] = 1.0 / (bMax - cMax);
+        project(first, cMin, cMax, bMin, bMax, cu, cv, bu0, bu1, bv0, bv1);
+        double loUMin = pUMin;
+        double loUMax = pUMax;
+        double loVMin = pVMin;
+        double loVMax = pVMax;
+        project(first + 1, cMin, cMax, bMin, bMax, cu, cv, bu0, bu1, bv0, bv1);
+        double hiUMin = pUMin;
+        double hiUMax = pUMax;
+        double hiVMin = pVMin;
+        double hiVMax = pVMax;
         int count = 0;
         for (int k = first; count < MAX_SLABS; k += step) {
             count++;
-            double uMin = Double.MAX_VALUE;
-            double uMax = -Double.MAX_VALUE;
-            double vMin = Double.MAX_VALUE;
-            double vMax = -Double.MAX_VALUE;
-            for (int plane = k; plane <= k + 1; plane++) {
-                for (int ci = 0; ci < 2; ci++) {
-                    double cd = ci == 0 ? cMin : cMax;
-                    for (int bi = 0; bi < 2; bi++) {
-                        double bd = bi == 0 ? bMin : bMax;
-                        double t = (plane - cd) / (bd - cd);
-                        double s = 1.0 - t;
-                        uMin = Math.min(uMin, s * cell[u] + t * BOX[u]);
-                        uMax = Math.max(uMax, s * (cell[u] + 1) + t * BOX[u + 3]);
-                        vMin = Math.min(vMin, s * cell[v] + t * BOX[v]);
-                        vMax = Math.max(vMax, s * (cell[v] + 1) + t * BOX[v + 3]);
-                    }
-                }
-            }
-            int u0 = Mth.floor(uMin - 1.0E-4);
-            int u1 = Mth.floor(uMax + 1.0E-4);
-            int v0 = Mth.floor(vMin - 1.0E-4);
-            int v1 = Mth.floor(vMax + 1.0E-4);
-            if ((u1 - u0 + 1) * (v1 - v0 + 1) <= MAX_FOOTPRINT && opaque(d, k, u, u0, u1, v, v0, v1)) {
+            int u0 = Mth.floor(Math.min(loUMin, hiUMin) - 1.0E-4);
+            int u1 = Mth.floor(Math.max(loUMax, hiUMax) + 1.0E-4);
+            int v0 = Mth.floor(Math.min(loVMin, hiVMin) - 1.0E-4);
+            int v1 = Mth.floor(Math.max(loVMax, hiVMax) + 1.0E-4);
+            if ((u1 - u0 + 1) * (v1 - v0 + 1) <= footprint && opaque(d, k, u, u0, u1, v, v0, v1)) {
                 return true;
             }
-            if (k == last) {
+            if (k == last || count >= MAX_SLABS) {
                 break;
+            }
+            if (step > 0) {
+                loUMin = hiUMin;
+                loUMax = hiUMax;
+                loVMin = hiVMin;
+                loVMax = hiVMax;
+                project(k + 2, cMin, cMax, bMin, bMax, cu, cv, bu0, bu1, bv0, bv1);
+                hiUMin = pUMin;
+                hiUMax = pUMax;
+                hiVMin = pVMin;
+                hiVMax = pVMax;
+            } else {
+                hiUMin = loUMin;
+                hiUMax = loUMax;
+                hiVMin = loVMin;
+                hiVMax = loVMax;
+                project(k - 1, cMin, cMax, bMin, bMax, cu, cv, bu0, bu1, bv0, bv1);
+                loUMin = pUMin;
+                loUMax = pUMax;
+                loVMin = pVMin;
+                loVMax = pVMax;
             }
         }
         return false;
+    }
+
+    private static void project(int plane, double cMin, double cMax, double bMin, double bMax, int cu, int cv, double bu0, double bu1, double bv0, double bv1) {
+        double t0 = (plane - cMin) * INV[0];
+        double t1 = (plane - cMin) * INV[1];
+        double t2 = (plane - cMax) * INV[2];
+        double t3 = (plane - cMax) * INV[3];
+        double tMin = Math.min(Math.min(t0, t1), Math.min(t2, t3));
+        double tMax = Math.max(Math.max(t0, t1), Math.max(t2, t3));
+        double du0 = bu0 - cu;
+        double du1 = bu1 - (cu + 1);
+        double dv0 = bv0 - cv;
+        double dv1 = bv1 - (cv + 1);
+        double uMin = cu + (du0 < 0 ? tMax : tMin) * du0;
+        double uMax = (cu + 1) + (du1 > 0 ? tMax : tMin) * du1;
+        double vMin = cv + (dv0 < 0 ? tMax : tMin) * dv0;
+        double vMax = (cv + 1) + (dv1 > 0 ? tMax : tMin) * dv1;
+        pUMin = uMin;
+        pUMax = uMax;
+        pVMin = vMin;
+        pVMax = vMax;
     }
 
     private static boolean opaque(int d, int k, int u, int u0, int u1, int v, int v0, int v1) {
@@ -259,11 +379,29 @@ public final class Occlusion {
                     unsettled = true;
                     return false;
                 }
-                if (!level.getBlockState(POS.set(p[0], p[1], p[2])).isSolidRender()) {
+                if (!solid(p[0], p[1], p[2])) {
                     return false;
                 }
             }
         }
         return true;
+    }
+
+    private static boolean solid(int x, int y, int z) {
+        int cx = x >> 4;
+        int cz = z >> 4;
+        if (chunk == null || cx != chunkX || cz != chunkZ) {
+            chunk = level.getChunk(cx, cz);
+            chunkX = cx;
+            chunkZ = cz;
+            sectionIndex = Integer.MIN_VALUE;
+        }
+        int index = chunk.getSectionIndex(y);
+        if (index != sectionIndex) {
+            sectionIndex = index;
+            LevelChunkSection[] sections = chunk.getSections();
+            section = index >= 0 && index < sections.length ? sections[index] : null;
+        }
+        return section != null && !section.hasOnlyAir() && section.getBlockState(x & 15, y & 15, z & 15).isSolidRender();
     }
 }

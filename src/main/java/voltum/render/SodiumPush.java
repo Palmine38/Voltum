@@ -7,55 +7,67 @@ import org.lwjgl.system.MemoryUtil;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 
 public final class SodiumPush {
 
     private static final int ENTITY_SIZE = 36;
     private static final int BATCH = 256;
 
-    private static boolean tried;
-    private static MethodHandle tryOf;
-    private static MethodHandle push;
-    private static long scratch;
-
     private SodiumPush() {
     }
 
-    private static boolean init() {
-        if (!tried) {
-            tried = true;
+    private static final class Writer {
+
+        static final MethodHandle TRY_OF;
+        static final MethodHandle PUSH;
+        static final long SCRATCH;
+
+        static {
+            MethodHandle tryOf = null;
+            MethodHandle push = null;
             try {
                 Class<?> writer = Class.forName("net.caffeinemc.mods.sodium.api.vertex.buffer.VertexBufferWriter");
                 MethodHandles.Lookup lookup = MethodHandles.publicLookup();
                 for (java.lang.reflect.Method method : writer.getMethods()) {
                     if (method.getName().equals("tryOf") && method.getParameterCount() == 1) {
-                        tryOf = lookup.unreflect(method);
+                        tryOf = lookup.unreflect(method).asType(MethodType.methodType(Object.class, VertexConsumer.class));
                     } else if (method.getName().equals("push") && method.getParameterCount() == 4) {
-                        push = lookup.unreflect(method);
+                        push = lookup.unreflect(method).asType(MethodType.methodType(void.class, Object.class, MemoryStack.class, long.class, int.class, Object.class));
                     }
                 }
-                if (tryOf != null && push != null) {
-                    scratch = MemoryUtil.nmemAlloc((long) BATCH * ENTITY_SIZE);
-                }
-            } catch (ReflectiveOperationException | LinkageError e) {
+            } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
                 tryOf = null;
             }
+            if (tryOf == null || push == null) {
+                tryOf = null;
+                push = null;
+            }
+            TRY_OF = tryOf;
+            PUSH = push;
+            SCRATCH = tryOf == null ? 0L : MemoryUtil.nmemAlloc((long) BATCH * ENTITY_SIZE);
         }
-        return tryOf != null && push != null;
+    }
+
+    private static Object writer(VertexConsumer out) {
+        MethodHandle tryOf = Writer.TRY_OF;
+        if (tryOf == null) {
+            return null;
+        }
+        try {
+            return (Object) tryOf.invokeExact(out);
+        } catch (Throwable e) {
+            return null;
+        }
     }
 
     public static boolean pushRaw(VertexConsumer out, long address, int count, Object format) {
-        if (!init()) {
+        Object writer = writer(out);
+        if (writer == null) {
             return false;
         }
-        try {
-            Object writer = tryOf.invoke(out);
-            if (writer == null) {
-                return false;
-            }
-            try (MemoryStack stack = MemoryStack.stackPush()) {
-                push.invoke(writer, stack, address, count, format);
-            }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            Writer.PUSH.invokeExact(writer, stack, address, count, format);
             return true;
         } catch (Throwable e) {
             return false;
@@ -63,15 +75,7 @@ public final class SodiumPush {
     }
 
     public static boolean push(VertexConsumer out, float[] a, int floats, int stride, float ox, float oy, float oz) {
-        if (!init()) {
-            return false;
-        }
-        Object writer;
-        try {
-            writer = tryOf.invoke(out);
-        } catch (Throwable e) {
-            return false;
-        }
+        Object writer = writer(out);
         if (writer == null) {
             return false;
         }
@@ -80,6 +84,7 @@ public final class SodiumPush {
         //#else
         Object format = DefaultVertexFormat.NEW_ENTITY;
         //#endif
+        long scratch = Writer.SCRATCH;
         int count = floats / stride;
         int done = 0;
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -100,7 +105,7 @@ public final class SodiumPush {
                     MemoryUtil.memPutInt(p + 32, normal(a[v + 8]) | normal(a[v + 9]) << 8 | normal(a[v + 10]) << 16);
                     p += ENTITY_SIZE;
                 }
-                push.invoke(writer, stack, scratch, batch, format);
+                Writer.PUSH.invokeExact(writer, stack, scratch, batch, format);
                 done += batch;
             }
         } catch (Throwable e) {

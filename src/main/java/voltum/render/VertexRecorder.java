@@ -42,6 +42,52 @@ public final class VertexRecorder implements VertexConsumer {
         normals = false;
     }
 
+    public String describe(int member) {
+        int total = data.size();
+        int vertices = 0;
+        int first = -1;
+        for (int r = 0; r < memberIds.size(); r++) {
+            if (memberIds.getInt(r) == member) {
+                int from = memberStarts.getInt(r);
+                int to = r + 1 < memberIds.size() ? memberStarts.getInt(r + 1) : total;
+                vertices += (to - from) / STRIDE;
+                if (first < 0 && to > from) {
+                    first = from;
+                }
+            }
+        }
+        StringBuilder out = new StringBuilder().append(vertices).append(" vertices for this one, ").append(total / STRIDE).append(" in the layer");
+        if (first >= 0) {
+            float[] a = data.elements();
+            out.append(", first at ").append(a[first]).append(' ').append(a[first + 1]).append(' ').append(a[first + 2])
+                    .append(" color ").append(Integer.toHexString(Float.floatToRawIntBits(a[first + 3])))
+                    .append(" uv ").append(a[first + 4]).append(' ').append(a[first + 5])
+                    .append(" light ").append(Integer.toHexString(Float.floatToRawIntBits(a[first + 7])));
+        }
+        return out.toString();
+    }
+
+    public boolean bounds(int member, float[] box) {
+        int total = data.size();
+        float[] a = data.elements();
+        boolean any = false;
+        for (int r = memberIds.size() - 1; r >= 0; r--) {
+            if (memberIds.getInt(r) != member) {
+                continue;
+            }
+            int to = r + 1 < memberIds.size() ? memberStarts.getInt(r + 1) : total;
+            for (int i = memberStarts.getInt(r); i < to; i += STRIDE) {
+                for (int axis = 0; axis < 3; axis++) {
+                    float value = a[i + axis];
+                    box[axis] = Math.min(box[axis], value);
+                    box[axis + 3] = Math.max(box[axis + 3], value);
+                }
+                any = true;
+            }
+        }
+        return any;
+    }
+
     public void mark(int member) {
         int last = memberIds.size() - 1;
         if (last < 0 || memberIds.getInt(last) != member) {

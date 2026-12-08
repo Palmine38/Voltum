@@ -76,6 +76,21 @@ public class VoltumConfig extends MidnightConfig {
     @Entry
     public static boolean standBake = true;
 
+    @Entry
+    public static boolean cushionBake = true;
+
+    @Entry
+    public static boolean blockDisplayBake = true;
+
+    @Entry
+    public static boolean textDisplayBake = true;
+
+    @Entry
+    public static boolean entityOcclusion = true;
+
+    @Entry
+    public static boolean particleOcclusion = true;
+
     public static boolean headCullingActive() {
         return headsEnabled && headDistanceCulling;
     }
@@ -84,8 +99,16 @@ public class VoltumConfig extends MidnightConfig {
         return headsEnabled && headOcclusion;
     }
 
+    public static boolean particleOcclusionActive() {
+        return entitiesEnabled && particleOcclusion;
+    }
+
+    public static boolean entityOcclusionActive() {
+        return entitiesEnabled && entityOcclusion;
+    }
+
     public static boolean occlusionActive() {
-        return headOcclusionActive() || signsEnabled && signOcclusion || bannersEnabled && bannerOcclusion;
+        return headOcclusionActive() || signsEnabled && signOcclusion || bannersEnabled && bannerOcclusion || particleOcclusionActive() || entityOcclusionActive();
     }
 
     @Override

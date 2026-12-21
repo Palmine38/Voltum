@@ -18,4 +18,24 @@ public final class Cameras {
         //#endif
     }
 
+    public static float yRot() {
+        //#if MC >= 26.2
+        return Minecraft.getInstance().gameRenderer.mainCamera().yRot();
+        //#elif MC >= 1.21.11
+        return Minecraft.getInstance().gameRenderer.getMainCamera().yRot();
+        //#else
+        return Minecraft.getInstance().gameRenderer.getMainCamera().getYRot();
+        //#endif
+    }
+
+    public static float xRot() {
+        //#if MC >= 26.2
+        return Minecraft.getInstance().gameRenderer.mainCamera().xRot();
+        //#elif MC >= 1.21.11
+        return Minecraft.getInstance().gameRenderer.getMainCamera().xRot();
+        //#else
+        return Minecraft.getInstance().gameRenderer.getMainCamera().getXRot();
+        //#endif
+    }
+
 }

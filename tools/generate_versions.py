@@ -2,7 +2,7 @@ import os
 import shutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MOD_VERSION = "1.3.0"
+MOD_VERSION = "1.7.10"
 
 TARGETS = {
     "1.21.4": ("1.21.4", ">=1.21.4 <1.21.5", "1.13-SNAPSHOT", "8.14.1", 21, "0.17.3", "0.119.4+1.21.4", "1.7.3+1.21.4-fabric", "13.0.4", True),
@@ -13,6 +13,7 @@ TARGETS = {
     "26.1": ("26.1.2", ">=26.1 <26.2", "1.16-SNAPSHOT", "9.4.0", 25, "0.18.6", "0.155.3+26.1.2", "1.9.3+26.1-fabric", "18.0.2", False),
     "26.2": ("26.2", ">=26.2 <26.3", "1.17-SNAPSHOT", "9.5.1", 25, "0.19.3", "0.161.0+26.2", "1.9.3+26.2-fabric", "20.0.3", False),
     "26.3": ("26.3", ">=26.3 <26.4", "1.17-SNAPSHOT", "9.7.1", 25, "0.19.5", "0.161.0+26.3", "1.9.3+26.3-fabric", "21.0.0", False),
+    "26.4": ("26.4", ">=26.4 <26.5", "1.19.7", "9.9.3", 25, "0.20.1", "0.169.2+26.4", None, "21.0.0", False),
 }
 
 SETTINGS = """pluginManagement {
@@ -113,8 +114,11 @@ for name, (mc, dep, loom, gradle, java, loader, fapi, midnight, modmenu, obf) in
                 f"loom_version={loom}\n"
                 f"loader_version={loader}\n"
                 f"fabric_api_version={fapi}\n"
-                f"midnightlib_version={midnight}\n"
-                f"modmenu_version={modmenu}\n")
+                + (f"midnightlib_version={midnight}\n" if midnight else "")
+                + f"modmenu_version={modmenu}\n")
     with open(os.path.join(d, "build.gradle"), "w", newline="\n") as f:
-        f.write(BUILD_OBFUSCATED if obf else BUILD_UNOBFUSCATED)
+        build = BUILD_OBFUSCATED if obf else BUILD_UNOBFUSCATED
+        if not midnight:
+            build = "".join(line for line in build.splitlines(True) if "midnightlib" not in line)
+        f.write(build)
 print("generated", ", ".join(TARGETS))

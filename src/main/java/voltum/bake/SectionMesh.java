@@ -14,6 +14,10 @@ import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import net.minecraft.client.renderer.DynamicGpuData;
 import net.minecraft.client.renderer.oit.OitStage;
+//#if MC >= 26.4
+import com.mojang.blaze3d.vertex.CompactVectorArray;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
+//#endif
 //#elif MC >= 1.21.6
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
@@ -285,7 +289,11 @@ final class SectionMesh {
                     return false;
                 }
                 //#if MC >= 26.3
+                //#if MC >= 26.4
+                if (oit && translucent(type) && type.state.pipelineProvider.apply(OitStage.ACCUMULATE) == null) {
+                //#else
                 if (oit && translucent(type) && type.state.oitPipelineSet == null) {
+                //#endif
                     return false;
                 }
                 //#endif
@@ -295,7 +303,11 @@ final class SectionMesh {
                     return false;
                 }
                 //#if MC >= 26.3
+                //#if MC >= 26.4
+                if (oit && translucent(type) && type.state.pipelineProvider.apply(OitStage.ACCUMULATE) == null) {
+                //#else
                 if (oit && translucent(type) && type.state.oitPipelineSet == null) {
+                //#endif
                     return false;
                 }
                 //#endif
@@ -560,7 +572,11 @@ final class SectionMesh {
                         continue;
                     }
                     try (mesh) {
+                        //#if MC >= 26.4
+                        VertexFormat format = type.format();
+                        //#else
                         VertexFormat format = mesh.drawState().format();
+                        //#endif
                         if (mesh.drawState().vertexCount() * VertexRecorder.STRIDE != moving.recorder.data.size()) {
                             throw new IllegalStateException("moving layer changed its vertex count");
                         }
@@ -862,17 +878,28 @@ final class SectionMesh {
         try (mesh) {
             budget -= mesh.drawState().vertexCount();
             uploads += mesh.drawState().vertexCount();
+            //#if MC >= 26.4
+            ByteBufferBuilder.Result sorted = type.sortOnUpload() ? sortQuads(mesh, type.format()) : null;
+            java.nio.ByteBuffer indexData = sorted != null ? sorted.byteBuffer() : mesh.indexBuffer();
+            //#else
             if (type.sortOnUpload()) {
                 mesh.sortQuads(SCRATCH, RenderSystem.getProjectionType().vertexSorting());
             }
+            java.nio.ByteBuffer indexData = mesh.indexBuffer();
+            //#endif
             List<Runnable> owner = fixed ? fixedBuffers : buffers;
             GpuBuffer vertices = RenderSystem.getDevice().createBuffer(() -> "Voltum baked vertices", GpuBuffer.USAGE_VERTEX, mesh.vertexBuffer());
             owner.add(vertices::close);
             GpuBuffer indices = null;
-            if (mesh.indexBuffer() != null) {
-                indices = RenderSystem.getDevice().createBuffer(() -> "Voltum baked indices", GpuBuffer.USAGE_INDEX, mesh.indexBuffer());
+            if (indexData != null) {
+                indices = RenderSystem.getDevice().createBuffer(() -> "Voltum baked indices", GpuBuffer.USAGE_INDEX, indexData);
                 owner.add(indices::close);
             }
+            //#if MC >= 26.4
+            if (sorted != null) {
+                sorted.close();
+            }
+            //#endif
             parts.add(new Part(type, pipeline, vertices, indices, mesh.drawState().indexType(), mesh.drawState().indexCount(), flags, group, fixed, fog));
         }
     }
@@ -1143,9 +1170,20 @@ final class SectionMesh {
         //#endif
     }
 
+    //#if MC >= 26.4
+    private static ByteBufferBuilder.Result sortQuads(MeshData mesh, VertexFormat format) {
+        int vertexCount = mesh.drawState().vertexCount();
+        CompactVectorArray centroids = new CompactVectorArray(vertexCount / 4);
+        MeshData.decodeQuadCentroids(mesh.vertexBuffer(), vertexCount, format, centroids, 0);
+        return new MeshData.SortState(centroids, mesh.drawState().indexType()).buildSortedIndexBuffer(SCRATCH, RenderSystem.getProjectionType().vertexSorting());
+    }
+    //#endif
+
     //#if MC >= 1.21.6
     private static RenderPipeline pipeline(RenderType type) {
-        //#if MC >= 1.21.11
+        //#if MC >= 26.4
+        return type.state.pipelineProvider.apply(null);
+        //#elif MC >= 1.21.11
         return type.pipeline();
         //#else
         return ((RenderType.CompositeRenderType) type).renderPipeline;
@@ -1288,7 +1326,14 @@ final class SectionMesh {
 
     private static void draw(RenderPass pass, Batch batch, OitStage stage) {
         PreparedRenderType prepared = batch.prepared;
+        //#if MC >= 26.4
+        RenderPipeline base = prepared.pipelineProvider().apply(stage);
+        if (base == null) {
+            return;
+        }
+        //#else
         RenderPipeline base = stage == null ? prepared.pipeline() : prepared.oitPipelineSet().getPipeline(stage);
+        //#endif
         pass.pushDebugGroup(() -> "Voltum baked blocks");
         boolean iris = Shaders.active();
         if (iris) {
@@ -1317,7 +1362,18 @@ final class SectionMesh {
                 continue;
             }
             if (pipeline != current) {
+                //#if MC >= 26.4
+                if (!use(pass, prepared, pipeline)) {
+                    if (pipeline == base) {
+                        throw new IllegalStateException("Could not compile " + base.getLocation());
+                    }
+                    FlagShader.invalid(pipeline);
+                    current = null;
+                    continue;
+                }
+                //#else
                 use(pass, prepared, pipeline);
+                //#endif
                 current = pipeline;
             }
             if (part.flags != null) {
@@ -1336,7 +1392,13 @@ final class SectionMesh {
         }
         if (batch.movingVertices != null) {
             if (current != base) {
+                //#if MC >= 26.4
+                if (!use(pass, prepared, base)) {
+                    throw new IllegalStateException("Could not compile " + base.getLocation());
+                }
+                //#else
                 use(pass, prepared, base);
+                //#endif
             }
             if (iris) {
                 IrisCompat.setBlockEntity(batch.group);
@@ -1346,6 +1408,20 @@ final class SectionMesh {
         }
     }
 
+    //#if MC >= 26.4
+    private static boolean use(RenderPass pass, PreparedRenderType prepared, RenderPipeline pipeline) {
+        CompiledRenderPipeline compiled = RenderSystem.getCompiledPipelineNullable(pipeline, pass.activeSubpass());
+        if (compiled == null) {
+            return false;
+        }
+        pass.setPipeline(compiled);
+        RenderSystem.bindDefaultUniforms(pass);
+        for (PreparedRenderType.Texture texture : prepared.textures()) {
+            pass.setUniform(texture.name(), texture.textureView(), texture.sampler());
+        }
+        return true;
+    }
+    //#else
     private static void use(RenderPass pass, PreparedRenderType prepared, RenderPipeline pipeline) {
         pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
         if (prepared.scissorState().enabled()) {
@@ -1356,6 +1432,7 @@ final class SectionMesh {
             pass.setUniform(texture.name(), texture.textureView(), texture.sampler());
         }
     }
+    //#endif
 
     private static void draw(RenderPass pass, GpuBuffer vertices, GpuBuffer indices, IndexType indexType, int indexCount) {
         pass.setVertexBuffer(0, vertices.slice());

@@ -3,7 +3,11 @@ package voltum;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+//#if MC >= 26.4
+import voltum.config.OwnConfig;
+//#else
 import eu.midnightdust.lib.config.MidnightConfig;
+//#endif
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
@@ -41,7 +45,11 @@ public class Voltum implements ClientModInitializer {
     public void onInitializeClient() {
         migrate();
         ConfigValues.captureDefaults();
+        //#if MC >= 26.4
+        OwnConfig.init(MOD_ID, VoltumConfig.class);
+        //#else
         MidnightConfig.init(MOD_ID, VoltumConfig.class);
+        //#endif
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             HeadRendering.tick();
             BakedBlocks.INSTANCE.tick();

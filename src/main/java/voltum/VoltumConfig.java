@@ -1,6 +1,10 @@
 package voltum;
 
+//#if MC >= 26.4
+import voltum.config.OwnConfig;
+//#else
 import eu.midnightdust.lib.config.MidnightConfig;
+//#endif
 import voltum.atlas.HeadAtlas;
 import voltum.bake.BakedBlocks;
 import voltum.bake.BakedEntities;
@@ -8,7 +12,11 @@ import voltum.bake.BakedEntities;
 import voltum.render.EntityBatching;
 //#endif
 
+//#if MC >= 26.4
+public class VoltumConfig extends OwnConfig {
+//#else
 public class VoltumConfig extends MidnightConfig {
+//#endif
 
     @Entry
     public static boolean headsEnabled = true;

@@ -297,6 +297,50 @@ public final class VertexRecorder implements VertexConsumer {
         }
     }
 
+    public void replay(VertexConsumer out, boolean[] members, Matrix4f[] poses, Matrix3f[] normalMatrices) {
+        int total = data.size();
+        int runs = memberIds.size();
+        float[] a = data.elements();
+        int size = 0;
+        for (int r = 0; r < runs; r++) {
+            int member = memberIds.getInt(r);
+            if (members != null && !members[member]) {
+                continue;
+            }
+            int from = memberStarts.getInt(r);
+            int to = r + 1 < runs ? memberStarts.getInt(r + 1) : total;
+            int at = size;
+            size = gather(a, from, to, size);
+            if (normals) {
+                transformSubset(at, size, poses[member], normalMatrices[member], 0.0F, 0.0F, 0.0F);
+            } else {
+                transformPositions(at, size, poses[member]);
+            }
+        }
+        if (size == 0) {
+            return;
+        }
+        if (!normals || !SodiumPush.push(out, subset, size, STRIDE, 0.0F, 0.0F, 0.0F)) {
+            writeEach(out, subset, size, 0.0F, 0.0F, 0.0F);
+        }
+    }
+
+    private static void transformPositions(int from, int to, Matrix4f pose) {
+        float[] t = subset;
+        float m00 = pose.m00(), m01 = pose.m01(), m02 = pose.m02();
+        float m10 = pose.m10(), m11 = pose.m11(), m12 = pose.m12();
+        float m20 = pose.m20(), m21 = pose.m21(), m22 = pose.m22();
+        float m30 = pose.m30(), m31 = pose.m31(), m32 = pose.m32();
+        for (int i = from; i < to; i += STRIDE) {
+            float x = t[i];
+            float y = t[i + 1];
+            float z = t[i + 2];
+            t[i] = m00 * x + m10 * y + m20 * z + m30;
+            t[i + 1] = m01 * x + m11 * y + m21 * z + m31;
+            t[i + 2] = m02 * x + m12 * y + m22 * z + m32;
+        }
+    }
+
     private static int gather(float[] a, int from, int to, int size) {
         int length = to - from;
         if (size + length > subset.length) {
@@ -443,7 +487,7 @@ public final class VertexRecorder implements VertexConsumer {
     }
 
     private static byte normalByte(float value) {
-        return (byte) ((int) (Mth.clamp(value, -1.0F, 1.0F) * 127.0F) & 0xFF);
+        return (byte) ((int) (Math.clamp(value, -1.0F, 1.0F) * 127.0F) & 0xFF);
     }
 
     private void copyMoved(long address, int size, IntArrayList starts, int total) {

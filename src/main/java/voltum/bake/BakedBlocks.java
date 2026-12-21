@@ -211,6 +211,10 @@ public final class BakedBlocks {
         int tag = -1;
         boolean shaders;
         boolean entity;
+        boolean billboards;
+        float[] turns;
+        Matrix4f[] turnPoses;
+        Matrix3f[] turnNormals;
         boolean baked;
         int replayedFrame = -1;
         Object replayedTarget;
@@ -1562,7 +1566,11 @@ public final class BakedBlocks {
                 //#if MC >= 26.1
                 case "submitBlockModel" -> {
                     if (args.length == 9) {
+                        //#if MC >= 26.4
+                        int[] ids = null;
+                        //#else
                         int[] ids = section().shaders ? IrisCompat.ids() : null;
+                        //#endif
                         IrisCompat.ids(ids == null ? null : new int[3]);
                         try {
                             recordBlockModel(section(), ((PoseStack) args[0]).last(), (Function<ChunkSectionLayer, RenderType>) args[1],

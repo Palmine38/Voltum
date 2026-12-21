@@ -11,8 +11,15 @@ import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
+//#if MC >= 26.4
+import net.minecraft.client.renderer.texture.ExternalTextureProvider;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+//#else
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.DynamicTexture;
+//#endif
 import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
@@ -27,6 +34,21 @@ public final class HeadAtlas {
     public static final HeadAtlas INSTANCE = new HeadAtlas();
 
     public static final int PAGE_SIZE = 2048;
+    //#if MC >= 26.4
+    private static final Map<Identifier, NativeImage> SKINS = new ConcurrentHashMap<>();
+
+    public static void keepSkin(Identifier id, NativeImage contents) {
+        if (contents.getWidth() != 64 || contents.getHeight() != 64) {
+            return;
+        }
+        NativeImage copy = new NativeImage(64, 64, false);
+        copy.copyFrom(contents);
+        NativeImage old = SKINS.put(id, copy);
+        if (old != null) {
+            old.close();
+        }
+    }
+    //#endif
     static final int SLOT_W = 66;
     static final int SLOT_H = 18;
     static final int COLUMNS = PAGE_SIZE / SLOT_W;
@@ -99,7 +121,12 @@ public final class HeadAtlas {
         Page(int index) {
             id = Identifier.fromNamespaceAndPath(Voltum.MOD_ID, "heads/page_" + index);
             texture = new HeadPage(id.toString(), PAGE_SIZE);
+            //#if MC >= 26.4
+            Minecraft.getInstance().getTextureManager().registerProvider(id, new ExternalTextureProvider(texture, (identifier, directory) -> {
+            }));
+            //#else
             Minecraft.getInstance().getTextureManager().register(id, texture);
+            //#endif
             sorted = RenderTypes.entityTranslucent(id);
             unsorted = UnsortedRenderType.of(sorted, id);
             updateBatching();
@@ -184,6 +211,9 @@ public final class HeadAtlas {
             FhLayers.unregisterBatched(page.sorted);
             FhLayers.unregisterBatched(page.unsorted);
             Minecraft.getInstance().getTextureManager().release(page.id);
+            //#if MC >= 26.4
+            page.texture.close();
+            //#endif
         }
         pages.clear();
         generation++;
@@ -194,11 +224,15 @@ public final class HeadAtlas {
         if (id == null || type != RenderTypes.entityTranslucent(id)) {
             return NONE;
         }
+        //#if MC >= 26.4
+        NativeImage pixels = SKINS.get(id);
+        //#else
         AbstractTexture texture = ((TextureManagerAccessor) Minecraft.getInstance().getTextureManager()).fh$byPath().get(id);
         if (!(texture instanceof DynamicTexture dynamic)) {
             return NONE;
         }
         NativeImage pixels = dynamic.getPixels();
+        //#endif
         if (pixels == null || pixels.getWidth() != 64 || pixels.getHeight() != 64) {
             return NONE;
         }

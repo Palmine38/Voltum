@@ -20,17 +20,19 @@ vanilla screenshots.
   waving exactly like vanilla, the waving is computed by the GPU. Hidden behind blocks, optionally hidden far away.
 - **Armor stands**: armor stands standing still are baked the same way, with their armor, held items and heads,
   and rebuilt as soon as one moves or changes. The game stops handling them one by one (F3: `E: 0/512`). On 1.21.8 and older, entities are also drawn in far fewer calls.
-- **Cushions** (Minecraft 26.3): baked the same way, every color, even with someone sitting on them. A named
+- **Cushions** (Minecraft 26.3 and later): baked the same way, every color, even with someone sitting on them. A named
   cushion still shows its name when you look at it.
 - **Block displays and text displays**: baked the same way, with any transformation, text backgrounds and
-  text shadows. Displays facing the camera (billboard), moving or being interpolated stay normal, and so do text
-  displays while a shader pack is on.
+  text shadows. Displays facing the camera (billboard) are baked too and turned toward the camera each frame.
+  Moving or interpolated displays stay normal, and so do text displays and billboard displays while a shader pack
+  is on.
 - **Hide baked entities behind blocks** (on by default): baked armor stands, cushions and displays behind walls are skipped,
   and those at the edge of the entity distance stay baked.
 - **Faster translucent sort** (with shader packs): same order as vanilla, about ten times faster.
 - **Hide particles behind blocks** (on by default): particles completely hidden behind solid blocks are skipped,
   with the same safe test as heads. About twice the FPS with thousands of particles behind a wall.
-- **Less work for Sodium**: block entities baked by Voltum are left out of Sodium's per-frame block entity loop.
+- **Less work per frame**: block entities baked by Voltum are left out of the per-frame block entity loop, with or
+  without Sodium.
 - **Redstone-friendly**: levers, repeaters and doors next to baked blocks no longer rebuild them; only a real change
   (text, light, a block broken) does. Entities that keep changing wait longer before being baked again.
 
@@ -61,7 +63,7 @@ On Minecraft 26.3 the same walls go from 140 to 1414 FPS (signs), 176 to 1314 FP
 times vanilla on every version.
 
 1024 block displays: 129 to 682 FPS (1.21.8), 218 to 977 FPS (26.3). 1024 text displays: 26 to 649 FPS (1.21.8),
-188 to 939 FPS (26.3).
+188 to 939 FPS (26.3). 1024 billboard text displays: 60 to 618 FPS (1.21.8), 337 to 520 FPS (26.3).
 
 1024 cushions (26.3): 493 to 716 FPS, 376 to 1046 FPS behind a wall; with Complementary Reimagined 241 to 294 FPS
 (as fast as without cushions).
@@ -77,8 +79,10 @@ banners, 6 to 15 times on heads.
   **Entity Culling**, **ImmediatelyFast**: supported.
 - **MoreCulling**, **Optimized Block Entities**: supported, their sign text culling is paused while Voltum bakes signs,
   so baked signs keep their text on both sides.
-- Minecraft **1.21.4 to 1.21.11** and **26.1 to 26.3**, Fabric Loader and Fabric API required.
-- Lots of item frames and map art too? Its sister mod **Fast ImageFrames** does the same for item frames and maps.
+- **Better Block Entities**: supported, when it optimizes signs (or banners) Voltum leaves those to it.
+- **Fabulously Optimized**: tested with the full pack on every supported version.
+- Minecraft **1.21.4 to 1.21.11** and **26.1 to 26.4**, Fabric Loader and Fabric API required.
+- Lots of item frames and map art too? Its sister mod **Fast FrameRate** (formerly Fast ImageFrames) does the same for item frames and maps.
 
 ## Settings
 

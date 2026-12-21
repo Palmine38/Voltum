@@ -1,7 +1,7 @@
 #!/bin/bash
 cd "$(dirname "$0")/.."
 status=0
-names="shouldRender|renderEntities|submitEntities|getFramedMapId|extractRenderState|getPackedLightCoords|renderSkull|submitSkull|getRenderType|getPlayerSkinRenderType|setSectionDirty|renderLevel|renderBlockEntities|submitBlockEntities|extractArgument|tryExtractRenderState|setOwner|loadAdditional|fixedBuffers|byPath|destructionProgress|vertexPointer|elementsToFill|endLastVertex|getOrDefault|submitModel|entityTranslucent|updateBuffer|getShaderSource|renderBlockDestroyAnimation|sendBlockUpdated|setBlocksDirty"
+names="getRenderableBlockEntities|shouldRender|renderEntities|submitEntities|getFramedMapId|extractRenderState|getPackedLightCoords|renderSkull|submitSkull|getRenderType|getPlayerSkinRenderType|setSectionDirty|renderLevel|renderBlockEntities|submitBlockEntities|extractArgument|tryExtractRenderState|setOwner|loadAdditional|fixedBuffers|byPath|destructionProgress|vertexPointer|elementsToFill|endLastVertex|getOrDefault|submitModel|entityTranslucent|updateBuffer|getShaderSource|renderBlockDestroyAnimation|sendBlockUpdated|setBlocksDirty|calculateOrientation"
 for jar in dist/*.jar; do
     case "$jar" in *-26.*) continue ;; esac
     tmp=$(mktemp -d)

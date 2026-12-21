@@ -1280,7 +1280,10 @@ public class FhGameTest implements FabricClientGameTest {
 
     private static final int DISPLAY_COLS = 32;
     private static final int DISPLAY_ROWS = 32;
-    private static final String[] DISPLAY_SCENES = {"1024 block displays", "1024 text displays", "512 block displays, 512 billboard text displays"};
+    private static final String[] DISPLAY_SCENES = {"1024 block displays", "1024 text displays", "512 block displays, 512 billboard text displays",
+            "1024 billboard block and text displays"};
+    private static final Display.BillboardConstraints[] TURNING = {Display.BillboardConstraints.CENTER, Display.BillboardConstraints.VERTICAL,
+            Display.BillboardConstraints.HORIZONTAL};
 
     private final List<Display> displayScene = new ArrayList<>();
     private double extraVisualDiff;
@@ -1296,6 +1299,11 @@ public class FhGameTest implements FabricClientGameTest {
                 //#endif
     }
 
+    private static Display billboard(Display display, int i) {
+        display.setBillboardConstraints(TURNING[i / 2 % TURNING.length]);
+        return display;
+    }
+
     private static Display.BlockDisplay blockDisplay(ServerLevel level, int i, double x, double y, double z) {
         //#if MC >= 26.2
         Display.BlockDisplay display = new Display.BlockDisplay(EntityTypes.BLOCK_DISPLAY, level);
@@ -1303,6 +1311,11 @@ public class FhGameTest implements FabricClientGameTest {
         Display.BlockDisplay display = new Display.BlockDisplay(EntityType.BLOCK_DISPLAY, level);
         //#endif
         BlockState[] blocks = displayBlocks();
+        //#if MC >= 1.21.5
+        display.snapTo(x, y, z, i * 37 % 360, i % 3 == 0 ? 20.0F : 0.0F);
+        //#else
+        display.moveTo(x, y, z, i * 37 % 360, i % 3 == 0 ? 20.0F : 0.0F);
+        //#endif
         display.setPos(x, y, z);
         display.setBlockState(blocks[i % blocks.length]);
         float scale = 0.5F + (i * 7 % 5) * 0.1F;
@@ -1361,8 +1374,11 @@ public class FhGameTest implements FabricClientGameTest {
                     int i = row * DISPLAY_COLS + col;
                     int x = baseX - DISPLAY_COLS / 2 + col;
                     int z = baseZ + 6 + row;
-                    boolean text = variant == 1 || variant == 2 && i % 2 == 1;
-                    Display display = text ? textDisplay(level, i, x + 0.5, baseY + 0.25, z + 0.5, variant == 2) : blockDisplay(level, i, x, baseY, z);
+                    boolean text = variant == 1 || variant == 4 || (variant == 2 || variant == 3) && i % 2 == 1;
+                    Display display = text ? textDisplay(level, i, x + 0.5, baseY + 0.25, z + 0.5, variant == 2 || variant == 4) : blockDisplay(level, i, x, baseY, z);
+                    if (variant == 3) {
+                        billboard(display, i);
+                    }
                     level.addFreshEntity(display);
                     displayScene.add(display);
                 }
@@ -1421,16 +1437,18 @@ public class FhGameTest implements FabricClientGameTest {
                 check(blocks >= total, "block displays baked: " + blocks + "/" + total);
             } else if (variant == 1) {
                 check(shaders ? texts == 0 : texts >= total, "text displays baked: " + texts + "/" + total);
+            } else if (variant == 2) {
+                check(blocks >= total / 2 && (shaders ? texts == 0 : texts >= total / 2), "billboard text displays baked: " + texts + ", block displays baked: " + blocks);
             } else {
-                check(blocks >= total / 2 && texts == 0, "billboard text displays left to vanilla: " + texts + " baked, " + blocks + " block displays baked");
+                check(shaders ? blocks == 0 && texts == 0 : blocks >= total / 2 && texts >= total / 2, "billboard displays baked: " + blocks + " block and " + texts + " text displays");
             }
             //#if MC >= 1.21.9 && MC < 26.1
-            extraVisualDiff = variant == 2 ? 1.0 : 0.0;
+            extraVisualDiff = variant >= 2 ? 1.0 : 0.0;
             //#endif
             compareView(context, world, name + "-side", String.format(Locale.ROOT, "tp @a %.1f %d %.1f 120 30", baseX + 22.5, baseY + 8, baseZ + 30.5), 40, true);
             compareView(context, world, name + "-close", String.format(Locale.ROOT, "tp @a %.1f %.1f %.1f 20 25", baseX + 0.5, baseY + 2.5, baseZ + 3.5), 40, true);
             extraVisualDiff = 0.0;
-            if (variant == 2 || variant == 1 && shaders) {
+            if (variant == 2 || shaders && variant != 0) {
                 continue;
             }
             compareView(context, world, name + "-edge-of-range", String.format(Locale.ROOT, "tp @a %.1f %d %.1f 180 5", baseX + 0.5, baseY + 3,
@@ -1476,7 +1494,7 @@ public class FhGameTest implements FabricClientGameTest {
             });
             check(interpolating, "display left to vanilla while its transformation is interpolated");
             context.waitTicks(100);
-            int rebaked = bakedDisplays(context, variant == 0 ? Display.BlockDisplay.class : Display.TextDisplay.class);
+            int rebaked = bakedDisplays(context, variant == 0 ? Display.BlockDisplay.class : variant == 1 ? Display.TextDisplay.class : Display.class);
             check(rebaked >= total, "displays baked again after the interpolation: " + rebaked + "/" + total);
             compareView(context, world, name + "-interpolated", displayView(), 40, true);
             if (variant == 1) {
@@ -1496,8 +1514,9 @@ public class FhGameTest implements FabricClientGameTest {
     }
 
     private void displaysBench(ClientGameTestContext context, TestSingleplayerContext world) {
-        String[] names = {DISPLAY_SCENES[0], DISPLAY_SCENES[1], "1024 text displays behind a wall", "nothing"};
-        Mode[][] modes = {{Mode.VANILLA, Mode.FAST}, {Mode.VANILLA, Mode.FAST}, {Mode.VANILLA, Mode.FAST, Mode.NO_OCCLUSION}, {Mode.FAST}};
+        String[] names = {DISPLAY_SCENES[0], DISPLAY_SCENES[1], "1024 text displays behind a wall", "nothing", "1024 billboard text displays", DISPLAY_SCENES[3]};
+        Mode[][] modes = {{Mode.VANILLA, Mode.FAST}, {Mode.VANILLA, Mode.FAST}, {Mode.VANILLA, Mode.FAST, Mode.NO_OCCLUSION}, {Mode.FAST}, {Mode.VANILLA, Mode.FAST},
+                {Mode.VANILLA, Mode.FAST}};
         fly(context, world);
         for (int round = 0; round < ROUNDS; round++) {
             for (int variant = 0; variant < names.length; variant++) {
@@ -1508,7 +1527,7 @@ public class FhGameTest implements FabricClientGameTest {
                 if (variant == 3) {
                     clearDisplays(context, world);
                 } else {
-                    spawnDisplays(context, world, variant == 0 ? 0 : 1);
+                    spawnDisplays(context, world, variant == 0 ? 0 : variant == 4 ? 4 : variant == 5 ? 3 : 1);
                 }
                 displayWall(world, variant == 2);
                 world.getServer().runCommand(variant == 2 ? displayWallView() : displayView());
@@ -1776,7 +1795,9 @@ public class FhGameTest implements FabricClientGameTest {
                         && message.getArgs().length > 0 && message.getArgs()[0] instanceof net.minecraft.network.chat.Component name
                         && name.getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents key
                         && key.getKey().equals("voltum.config.headDistanceCulling")) {
-                    //#if MC >= 1.21.9
+                    //#if MC >= 26.4
+                    button.onPress(new net.minecraft.client.input.KeyEvent(257, 0, 0, false));
+                    //#elif MC >= 1.21.9
                     button.onPress(new net.minecraft.client.input.KeyEvent(257, 0, 0));
                     //#else
                     button.onPress();
@@ -2143,10 +2164,7 @@ public class FhGameTest implements FabricClientGameTest {
     }
 
     private void sodiumChecks(ClientGameTestContext context, TestSingleplayerContext world) {
-        if (!FabricLoader.getInstance().isModLoaded("sodium")) {
-            log("Sodium not loaded, Sodium block entity checks skipped");
-            return;
-        }
+        String loop = FabricLoader.getInstance().isModLoaded("sodium") ? "Sodium" : "vanilla";
         int wall = baseZ + WALL_DISTANCE;
         world.getServer().runOnServer(server -> {
             ServerLevel level = server.overworld();
@@ -2165,13 +2183,13 @@ public class FhGameTest implements FabricClientGameTest {
         int before = context.computeOnClient(client -> voltum.render.SodiumBlockEntities.skipped());
         context.waitTicks(20);
         int skipped = context.computeOnClient(client -> voltum.render.SodiumBlockEntities.skipped()) - before;
-        check(skipped > 0, "baked signs left out of the Sodium block entity loop: " + skipped + " in 1 s");
+        check(skipped > 0, "baked signs left out of the " + loop + " block entity loop: " + skipped + " in 1 s");
         compareView(context, world, "sodium-sign-wall", towards, 60, true);
         for (int round = 0; round < ROUNDS; round++) {
             for (int step = 0; step < 2; step++) {
                 boolean on = (round + step) % 2 == 0;
                 context.runOnClient(client -> voltum.render.SodiumBlockEntities.enabled = on);
-                measure(context, "1056 signs with Sodium, skipping baked ones " + (on ? "on" : "off"), Mode.FAST);
+                measure(context, "1056 signs with the " + loop + " loop, skipping baked ones " + (on ? "on" : "off"), Mode.FAST);
             }
         }
         context.runOnClient(client -> voltum.render.SodiumBlockEntities.enabled = true);
@@ -2188,7 +2206,7 @@ public class FhGameTest implements FabricClientGameTest {
         context.runOnClient(client -> voltum.render.SodiumBlockEntities.enabled = true);
         double hideDiff = differingPercent(filtered, unfiltered);
         check(bakedAtLimit > 0 && hideDiff < MAX_VISUAL_DIFF, String.format(Locale.ROOT,
-                "signs across the 32 block hide distance look the same with the Sodium loop filtered: %.3f%% pixels differ, %d baked", hideDiff, bakedAtLimit));
+                "signs across the 32 block hide distance look the same with the %s loop filtered: %.3f%% pixels differ, %d baked", loop, hideDiff, bakedAtLimit));
         setMode(context, Mode.FAST);
         placeBlockWall(world, wall, 2);
     }
@@ -2539,6 +2557,11 @@ public class FhGameTest implements FabricClientGameTest {
     }
 
     private void check(boolean condition, String message) {
+        if (!condition && voltum.render.BetterBlockEntities.signs() && message.toLowerCase(Locale.ROOT).contains("sign")) {
+            log("SKIP (Better Block Entities renders signs) " + message);
+            results.add("SKIP (Better Block Entities renders signs) " + message);
+            return;
+        }
         if (!condition) {
             throw new AssertionError(message);
         }

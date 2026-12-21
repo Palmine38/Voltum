@@ -1,6 +1,8 @@
 package voltum.config;
 
+//#if MC < 26.4
 import eu.midnightdust.lib.config.MidnightConfig;
+//#endif
 import voltum.Voltum;
 import voltum.VoltumConfig;
 
@@ -78,13 +80,21 @@ public final class ConfigValues {
                 throw new IllegalStateException(e);
             }
         }
+        //#if MC >= 26.4
+        OwnConfig.write(Voltum.MOD_ID);
+        //#else
         MidnightConfig.write(Voltum.MOD_ID);
+        //#endif
         VoltumConfig.onChanged();
     }
 
     private static Field[] entries() {
         return Arrays.stream(VoltumConfig.class.getFields())
+                //#if MC >= 26.4
+                .filter(field -> Modifier.isStatic(field.getModifiers()) && field.isAnnotationPresent(OwnConfig.Entry.class))
+                //#else
                 .filter(field -> Modifier.isStatic(field.getModifiers()) && field.isAnnotationPresent(MidnightConfig.Entry.class))
+                //#endif
                 .toArray(Field[]::new);
     }
 

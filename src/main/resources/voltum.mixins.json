@@ -2,6 +2,7 @@
   "required": true,
   "minVersion": "0.8",
   "package": "voltum.mixin",
+  "plugin": "voltum.mixin.VoltumMixinPlugin",
 //#if MC >= 26.3
   "compatibilityLevel": "JAVA_25",
 //#else
@@ -12,11 +13,15 @@
   },
   "client": [
     "BufferBuilderMixin",
+    "VanillaBlockEntityLoopMixin",
 //#if MC < 1.21.9
     "BufferSourceAccessor",
 //#endif
 //#if MC < 1.21.9 || MC >= 1.21.11 && MC < 26.1
     "BufferSourceMixin",
+//#endif
+//#if MC >= 1.21.11 && MC < 26.1
+    "MainPassFlushMixin",
 //#endif
 //#if MC >= 1.21.6 && MC < 1.21.9
     "PlayerHeadSpecialRendererMixin",
@@ -51,6 +56,7 @@
     "ClientLevelMixin",
     "BlockEntityRenderDispatcherMixin",
     "EntityRenderDispatcherMixin",
+    "DisplayRendererMixin",
     "MeshDataSortStateMixin",
     "ParticleCullingMixin",
     "SignBlockEntityMixin",
@@ -60,6 +66,9 @@
     "SkullBlockEntityMixin",
 //#endif
     "SkullBlockRendererMixin",
+//#if MC >= 26.4
+    "SkinTextureDownloaderMixin",
+//#endif
     "TextureManagerAccessor"
   ]
 }

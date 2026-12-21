@@ -21,6 +21,7 @@ import net.minecraft.world.level.block.entity.SkullBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import voltum.VoltumConfig;
+import voltum.render.BetterBlockEntities;
 import voltum.render.Occlusion;
 //#if MC >= 26.3
 import net.minecraft.world.level.block.entity.SignTextSlot;
@@ -43,10 +44,10 @@ public enum Kind {
             return HEAD;
         }
         if (blockEntity instanceof SignBlockEntity) {
-            return SIGN;
+            return BetterBlockEntities.signs() ? null : SIGN;
         }
         if (blockEntity instanceof BannerBlockEntity) {
-            return BANNER;
+            return BetterBlockEntities.banners() ? null : BANNER;
         }
         return null;
     }
@@ -162,7 +163,11 @@ public enum Kind {
     }
 
     private static boolean cameraOutline(SignText text) {
+        //#if MC >= 26.4
+        return text != null && text.hasGlowingText() && text.getColor() != DyeColor.BLACK;
+        //#else
         return text != null && text.hasGlowingText() && text.getColor().getTextColor() != DyeColor.BLACK.getTextColor();
+        //#endif
     }
 
     static boolean outlineVisible(BlockPos pos) {
@@ -201,7 +206,11 @@ public enum Kind {
         }
         var lines = text.getMessages(Minecraft.getInstance().isTextFilteringEnabled());
         for (Component line : lines) {
+            //#if MC >= 26.4
+            if (line.<Boolean>visitUnbounded((style, string) -> style.isObfuscated() ? FOUND : Optional.empty(), Style.EMPTY).isPresent()) {
+            //#else
             if (line.<Boolean>visit((style, string) -> style.isObfuscated() ? FOUND : Optional.empty(), Style.EMPTY).isPresent()) {
+            //#endif
                 return true;
             }
         }

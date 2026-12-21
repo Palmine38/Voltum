@@ -30,7 +30,10 @@ import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
+import org.joml.Matrix3f;
 import org.joml.Matrix4fc;
+import org.joml.Quaternionf;
+import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import voltum.Voltum;
 import voltum.VoltumConfig;
 import voltum.atlas.HeadAtlas;
@@ -74,8 +77,15 @@ public final class BakedEntities {
     private static final boolean[] NONE = new boolean[0];
     private static final Optional<Boolean> FOUND = Optional.of(Boolean.TRUE);
     private static final byte SEE_THROUGH = 2;
+    private static final int TURN = 6;
+    private static final Display.BillboardConstraints[] CONSTRAINTS = Display.BillboardConstraints.values();
+
+    public static boolean unrotated;
+    public static boolean billboardBake = true;
 
     private final Long2ObjectOpenHashMap<BakedBlocks.Section> sections = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<BakedBlocks.Section> billboards = new Long2ObjectOpenHashMap<>();
+    private final Quaternionf turn = new Quaternionf();
     private final LongLinkedOpenHashSet pending = new LongLinkedOpenHashSet();
     private final Reference2ObjectOpenHashMap<Entity, Member> members = new Reference2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<List<Entity>> tracked = new Long2ObjectOpenHashMap<>();
@@ -179,7 +189,7 @@ public final class BakedEntities {
             return;
         }
         if (!enabled()) {
-            if (!members.isEmpty() || !sections.isEmpty()) {
+            if (!members.isEmpty() || !sections.isEmpty() || !billboards.isEmpty()) {
                 clear();
             }
             return;
@@ -191,6 +201,9 @@ public final class BakedEntities {
         if (HeadAtlas.INSTANCE.getGeneration() != atlasGeneration) {
             atlasGeneration = HeadAtlas.INSTANCE.getGeneration();
             for (BakedBlocks.Section section : sections.values()) {
+                pending.add(section.key);
+            }
+            for (BakedBlocks.Section section : billboards.values()) {
                 pending.add(section.key);
             }
         }
@@ -248,7 +261,7 @@ public final class BakedEntities {
 
     @SuppressWarnings({"rawtypes", "unchecked"})
     private boolean joins(Entity entity, Member member, EntityRenderDispatcher dispatcher, long key) {
-        BakedBlocks.Section section = sections.get(key);
+        BakedBlocks.Section section = (billboard(entity) ? billboards : sections).get(key);
         if (section == null || !section.baked) {
             return true;
         }
@@ -380,43 +393,54 @@ public final class BakedEntities {
     //#else
     public void draw(PoseStack poseStack, MultiBufferSource buffers) {
     //#endif
-        if (sections.isEmpty() || level == null) {
+        if (sections.isEmpty() && billboards.isEmpty() || level == null) {
             return;
         }
         Vec3 camera = Cameras.position();
+        float yRot = Cameras.yRot();
+        float xRot = Cameras.xRot();
         long gameTime = level.getGameTime();
         int occluded = 0;
         int[] stats = drawStats;
         java.util.Arrays.fill(stats, 0);
-        for (BakedBlocks.Section section : sections.values()) {
-            stats[0]++;
-            if (!section.baked || section.replayedFrame != frame || !section.drawn) {
-                continue;
+        for (Long2ObjectOpenHashMap<BakedBlocks.Section> map : List.of(billboards, sections)) {
+            for (BakedBlocks.Section section : map.values()) {
+                stats[0]++;
+                if (!section.baked || section.replayedFrame != frame || !section.drawn) {
+                    continue;
+                }
+                stats[1]++;
+                if (frustum != null && !frustum.isVisible(box(section))) {
+                    continue;
+                }
+                stats[2]++;
+                if (occluded(section)) {
+                    occluded++;
+                    continue;
+                }
+                boolean[] mask = mask(section, camera);
+                if (mask == NONE) {
+                    continue;
+                }
+                stats[3]++;
+                poseStack.pushPose();
+                poseStack.translate(section.originX - camera.x, section.originY - camera.y, section.originZ - camera.z);
+                if (section.billboards) {
+                    turn(section, poseStack.last(), yRot, xRot);
+                    //#if MC >= 1.21.9
+                    submitTurned(section, poseStack, out, mask);
+                    //#else
+                    replayTurned(section, buffers, mask);
+                    //#endif
+                } else if (!SectionMesh.queue(section, poseStack.last(), 0.0F, 0.0F, 0.0F, gameTime, 0.0F, mask)) {
+                    //#if MC >= 1.21.9
+                    submit(section, poseStack, out, 0.0F, 0.0F, 0.0F, mask);
+                    //#else
+                    replay(section, poseStack.last(), buffers, 0.0F, 0.0F, 0.0F, mask);
+                    //#endif
+                }
+                poseStack.popPose();
             }
-            stats[1]++;
-            if (frustum != null && !frustum.isVisible(box(section))) {
-                continue;
-            }
-            stats[2]++;
-            if (occluded(section)) {
-                occluded++;
-                continue;
-            }
-            boolean[] mask = mask(section, camera);
-            if (mask == NONE) {
-                continue;
-            }
-            stats[3]++;
-            poseStack.pushPose();
-            poseStack.translate(section.originX - camera.x, section.originY - camera.y, section.originZ - camera.z);
-            if (!SectionMesh.queue(section, poseStack.last(), 0.0F, 0.0F, 0.0F, gameTime, 0.0F, mask)) {
-                //#if MC >= 1.21.9
-                submit(section, poseStack, out, 0.0F, 0.0F, 0.0F, mask);
-                //#else
-                replay(section, poseStack.last(), buffers, 0.0F, 0.0F, 0.0F, mask);
-                //#endif
-            }
-            poseStack.popPose();
         }
         occludedSections = occluded;
     }
@@ -473,7 +497,35 @@ public final class BakedEntities {
             }
         }
     }
+
+    private static void submitTurned(BakedBlocks.Section section, PoseStack poseStack, SubmitNodeCollector out, boolean[] mask) {
+        boolean[] members = mask == null ? null : mask.clone();
+        Matrix4f[] poses = section.turnPoses;
+        Matrix3f[] normals = section.turnNormals;
+        for (BakedBlocks.Group group : section.groups) {
+            for (Map.Entry<RenderType, VertexRecorder> layer : group.layers.entrySet()) {
+                VertexRecorder recorder = layer.getValue();
+                if (!recorder.data.isEmpty()) {
+                    out.submitCustomGeometry(poseStack, layer.getKey(), (pose, consumer) -> recorder.replay(consumer, members, poses, normals));
+                }
+            }
+        }
+    }
     //#else
+    private static void replayTurned(BakedBlocks.Section section, MultiBufferSource buffers, boolean[] mask) {
+        for (BakedBlocks.Group group : section.groups) {
+            for (Map.Entry<RenderType, VertexRecorder> layer : group.layers.entrySet()) {
+                VertexRecorder recorder = layer.getValue();
+                if (!recorder.data.isEmpty()) {
+                    recorder.replay(buffers.getBuffer(layer.getKey()), mask, section.turnPoses, section.turnNormals);
+                }
+            }
+        }
+        if (buffers instanceof MultiBufferSource.BufferSource source) {
+            source.endLastBatch();
+        }
+    }
+
     public boolean renderShadow(Entity entity, double dx, double dy, double dz, PoseStack poseStack, MultiBufferSource buffers) {
         BakedBlocks.Section section = shadowSection(entity);
         if (section == null) {
@@ -521,6 +573,33 @@ public final class BakedEntities {
     }
     //#endif
 
+    private void turn(BakedBlocks.Section section, PoseStack.Pose pose, float cameraYRot, float cameraXRot) {
+        float[] turns = section.turns;
+        Matrix4f[] poses = section.turnPoses;
+        Matrix3f[] normals = section.turnNormals;
+        for (int i = 0, n = poses.length; i < n; i++) {
+            int at = i * TURN;
+            float yRot = turns[at + 3];
+            float xRot = turns[at + 4];
+            switch (CONSTRAINTS[(int) turns[at + 5]]) {
+                case VERTICAL -> yRot = cameraYRot - 180.0F;
+                case HORIZONTAL -> xRot = -cameraXRot;
+                case CENTER -> {
+                    yRot = cameraYRot - 180.0F;
+                    xRot = -cameraXRot;
+                }
+                default -> {
+                }
+            }
+            turn.rotationYXZ((float) (-Math.PI / 180.0) * yRot, (float) (Math.PI / 180.0) * xRot, 0.0F);
+            float x = turns[at];
+            float y = turns[at + 1];
+            float z = turns[at + 2];
+            poses[i].set(pose.pose()).translate(x, y, z).rotate(turn).translate(-x, -y, -z);
+            normals[i].set(pose.normal()).rotate(turn);
+        }
+    }
+
     private static void replay(VertexRecorder recorder, PoseStack.Pose pose, VertexConsumer out, float ox, float oy, float oz, boolean[] mask) {
         Matrix4f matrix = pose.pose();
         boolean translation = (matrix.properties() & Matrix4fc.PROPERTY_TRANSLATION) != 0;
@@ -556,15 +635,27 @@ public final class BakedEntities {
 
     private static boolean display(Display display) {
         Display.RenderState state = display.renderState();
-        if (state == null || state.billboardConstraints() != Display.BillboardConstraints.FIXED || shadow(display, state)) {
+        if (state == null || state.billboardConstraints() != Display.BillboardConstraints.FIXED && (!billboardBake || Shaders.active()) || shadow(display, state)) {
             return false;
         }
         if (display instanceof Display.TextDisplay text) {
             Display.TextDisplay.TextRenderState textState = text.textRenderState();
             return textState != null && (textState.flags() & SEE_THROUGH) == 0
+                    //#if MC >= 26.4
+                    && textState.text().<Boolean>visitUnbounded((style, string) -> style.isObfuscated() ? FOUND : Optional.empty(), Style.EMPTY).isEmpty();
+                    //#else
                     && textState.text().<Boolean>visit((style, string) -> style.isObfuscated() ? FOUND : Optional.empty(), Style.EMPTY).isEmpty();
+                    //#endif
         }
         return true;
+    }
+
+    private static boolean billboard(Entity entity) {
+        if (!(entity instanceof Display display)) {
+            return false;
+        }
+        Display.RenderState state = display.renderState();
+        return state != null && state.billboardConstraints() != Display.BillboardConstraints.FIXED;
     }
 
     private static boolean shadow(Display display, Display.RenderState state) {
@@ -659,16 +750,29 @@ public final class BakedEntities {
         if (old != null) {
             unbake(old);
         }
+        old = billboards.remove(key);
+        if (old != null) {
+            unbake(old);
+        }
         List<Entity> list = tracked.get(key);
         if (list == null || list.isEmpty() || level == null) {
             return;
         }
         rebuilds++;
+        if (bake(key, list, false)) {
+            bake(key, list, true);
+        }
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private boolean bake(long key, List<Entity> list, boolean turning) {
         Minecraft minecraft = Minecraft.getInstance();
         EntityRenderDispatcher dispatcher = minecraft.getEntityRenderDispatcher();
         BakedBlocks.Section section = new BakedBlocks.Section(key, null);
         section.entity = true;
+        section.billboards = turning;
         section.shaders = Shaders.active();
+        FloatArrayList turns = turning ? new FloatArrayList() : null;
         section.recordingGroup = section.group(0);
         //#if MC >= 1.21.9
         CameraRenderState cameraState = new CameraRenderState();
@@ -681,7 +785,8 @@ public final class BakedEntities {
         try {
             for (Entity entity : list) {
                 Member member = members.get(entity);
-                if (member == null || entity.isRemoved() || tick - member.stableSince < member.stableTicks() || tick < member.rejectedUntil || !candidate(entity, dispatcher)) {
+                if (member == null || billboard(entity) != turning || entity.isRemoved() || tick - member.stableSince < member.stableTicks() || tick < member.rejectedUntil
+                        || !candidate(entity, dispatcher)) {
                     continue;
                 }
                 EntityRenderer renderer = dispatcher.getRenderer(entity);
@@ -695,20 +800,33 @@ public final class BakedEntities {
                     IrisCompat.setEntity(IrisCompat.entityId(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType())));
                 }
                 poseStack.pushPose();
-                //#if MC >= 1.21.9
-                BakedBlocks.INSTANCE.record(section, () -> dispatcher.submit(state, cameraState, entity.getX() - section.originX, entity.getY() - section.originY,
-                        entity.getZ() - section.originZ, poseStack, BakedBlocks.INSTANCE.collector));
-                //#else
-                int light = dispatcher.getPackedLightCoords(entity, 1.0F);
-                dispatcher.render(entity, entity.getX() - section.originX, entity.getY() - section.originY, entity.getZ() - section.originZ, 1.0F, poseStack, recorder, light);
-                //#endif
+                unrotated = turning;
+                try {
+                    //#if MC >= 1.21.9
+                    BakedBlocks.INSTANCE.record(section, () -> dispatcher.submit(state, cameraState, entity.getX() - section.originX, entity.getY() - section.originY,
+                            entity.getZ() - section.originZ, poseStack, BakedBlocks.INSTANCE.collector));
+                    //#else
+                    int light = dispatcher.getPackedLightCoords(entity, 1.0F);
+                    dispatcher.render(entity, entity.getX() - section.originX, entity.getY() - section.originY, entity.getZ() - section.originZ, 1.0F, poseStack, recorder, light);
+                    //#endif
+                } finally {
+                    unrotated = false;
+                }
                 poseStack.popPose();
+                if (turning) {
+                    turns.add((float) (entity.getX() - section.originX));
+                    turns.add((float) (entity.getY() - section.originY));
+                    turns.add((float) (entity.getZ() - section.originZ));
+                    turns.add(entity.getYRot());
+                    turns.add(entity.getXRot());
+                    turns.add(((Display) entity).renderState().billboardConstraints().ordinal());
+                }
                 if (section.shaders) {
                     IrisCompat.setEntity(previous);
                 }
                 baked.add(member);
                 member.light = dispatcher.getPackedLightCoords(entity, 1.0F);
-                AABB box = entity instanceof Display ? drawnBox(section, entity) : entity.getBoundingBox().inflate(entity instanceof ArmorStand ? STAND_MARGIN : MARGIN);
+                AABB box = entity instanceof Display ? drawnBox(section, entity, turning) : entity.getBoundingBox().inflate(entity instanceof ArmorStand ? STAND_MARGIN : MARGIN);
                 section.entities.add(entity);
                 if (baked.size() == 1) {
                     section.minX = box.minX;
@@ -738,19 +856,29 @@ public final class BakedEntities {
                     member.rejectedUntil = Integer.MAX_VALUE;
                 }
             }
-            return;
+            return false;
         }
         if (baked.isEmpty()) {
-            return;
+            return true;
+        }
+        if (turning) {
+            section.turns = turns.toFloatArray();
+            section.turnPoses = new Matrix4f[baked.size()];
+            section.turnNormals = new Matrix3f[baked.size()];
+            for (int i = 0; i < baked.size(); i++) {
+                section.turnPoses[i] = new Matrix4f();
+                section.turnNormals[i] = new Matrix3f();
+            }
         }
         section.baked = true;
         for (Member member : baked) {
             member.section = section;
         }
-        sections.put(key, section);
+        (turning ? billboards : sections).put(key, section);
+        return true;
     }
 
-    private AABB drawnBox(BakedBlocks.Section section, Entity entity) {
+    private AABB drawnBox(BakedBlocks.Section section, Entity entity, boolean turning) {
         float[] box = bounds;
         java.util.Arrays.fill(box, 0, 3, Float.POSITIVE_INFINITY);
         java.util.Arrays.fill(box, 3, 6, Float.NEGATIVE_INFINITY);
@@ -763,6 +891,16 @@ public final class BakedEntities {
         }
         if (!any) {
             return entity.getBoundingBox().inflate(MARGIN);
+        }
+        if (turning) {
+            double x = entity.getX() - section.originX;
+            double y = entity.getY() - section.originY;
+            double z = entity.getZ() - section.originZ;
+            double dx = Math.max(Math.abs(box[0] - x), Math.abs(box[3] - x));
+            double dy = Math.max(Math.abs(box[1] - y), Math.abs(box[4] - y));
+            double dz = Math.max(Math.abs(box[2] - z), Math.abs(box[5] - z));
+            double radius = Math.sqrt(dx * dx + dy * dy + dz * dz) + MARGIN;
+            return new AABB(entity.getX() - radius, entity.getY() - radius, entity.getZ() - radius, entity.getX() + radius, entity.getY() + radius, entity.getZ() + radius);
         }
         return new AABB(section.originX + box[0], section.originY + box[1], section.originZ + box[2], section.originX + box[3], section.originY + box[4],
                 section.originZ + box[5]).inflate(MARGIN);
@@ -818,8 +956,9 @@ public final class BakedEntities {
                 member.section = null;
             }
         }
-        if (sections.get(section.key) == section) {
-            sections.remove(section.key);
+        Long2ObjectOpenHashMap<BakedBlocks.Section> map = section.billboards ? billboards : sections;
+        if (map.get(section.key) == section) {
+            map.remove(section.key);
             pending.add(section.key);
         }
     }
@@ -832,7 +971,11 @@ public final class BakedEntities {
             }
             section.baked = false;
         }
+        for (BakedBlocks.Section section : billboards.values()) {
+            section.baked = false;
+        }
         sections.clear();
+        billboards.clear();
         pending.clear();
         members.clear();
         tracked.clear();

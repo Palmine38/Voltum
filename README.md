@@ -7,10 +7,11 @@ shader packs see the same geometry. Every feature is
 checked by in-game tests that compare screenshots with and without the mod.
 
 Works with Sodium, Iris (with and without shader packs), Entity Culling and ImmediatelyFast. For item frames and map walls, see Fast
-ImageFrames, its sister mod.
+FrameRate (formerly Fast ImageFrames), its sister mod.
 
-- Minecraft 1.21.4 to 1.21.11 and 26.1 to 26.3, Fabric Loader, Fabric API. Mod Menu is optional.
-- MidnightLib is bundled in the jar.
+- Minecraft 1.21.4 to 1.21.11 and 26.1 to 26.4, Fabric Loader, Fabric API. Mod Menu is optional.
+- MidnightLib is bundled in the jar up to 26.3; the 26.4 jar needs no library (it reads and writes the same
+  `config/voltum.json` itself).
 - License: GNU LGPL v3 (`COPYING.LESSER`), see [License](#license).
 
 ## Install
@@ -27,6 +28,7 @@ Put the jar matching your Minecraft version in `mods/`, next to Fabric API:
 | `Voltum-26.1-fabric-<version>.jar` | 26.1 to 26.1.2 | 25 |
 | `Voltum-26.2-fabric-<version>.jar` | 26.2 | 25 |
 | `Voltum-26.3-fabric-<version>.jar` | 26.3 | 25 |
+| `Voltum-26.4-fabric-<version>.jar` | 26.4, 26.4.1 | 25 |
 
 ## Settings
 
@@ -122,7 +124,7 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
   of the pack, each piece with the entity and item ids Iris gives it; in the shadow pass one stand per section is
   kept and draws the shadow of the whole section (1.5.2: up to 1.21.8 that shadow is drawn right away, inside the
   pack's entity shadow pass; it used to wait for the block entity shadows, which some packs skip, and was lost).
-- **Cushions** (1.6.0, Minecraft 26.3): cushions are baked per chunk section like armor stands, in all sixteen
+- **Cushions** (1.6.0, Minecraft 26.3 and later): cushions are baked per chunk section like armor stands, in all sixteen
   colors, on full blocks and slabs, and stay baked while someone sits on them (the rider is drawn the normal way).
   A section is rebuilt as soon as one of its cushions changes (color, light, placed, broken). A named cushion stays
   baked until you look at it: while it is targeted it is drawn the normal way, with its name. Cushions showing their
@@ -134,8 +136,9 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
   opacity. Their box for frustum and hide behind blocks is the box of the vertices actually recorded, since a
   transformation can move a display far from its position. A section is rebuilt as soon as one of its displays
   moves or changes (block, text, colors, transformation, light, text background opacity setting). Displays that
-  face the camera (billboard other than fixed), that are being interpolated, glowing, riding an entity or casting a
-  shadow, text displays seen through walls and text with obfuscated characters are drawn the normal way. On 26.x,
+  are being interpolated, glowing, riding an entity or casting a
+  shadow, text displays seen through walls and text with obfuscated characters are drawn the normal way (displays
+  facing the camera are baked since 1.7.8, see below). On 26.x,
   Fabric API turns block models into meshes of its renderer API; those meshes are recorded too. With Iris shader
   packs, block displays are baked with the same ids as vanilla Iris gives them, and text displays are drawn the
   normal way.
@@ -229,6 +232,31 @@ head use different textures, so every stand costs two draws. Measured on 1.21.8,
   passes of the shader pack. Voltum drew them earlier with the other translucent objects, so Complementary's ambient
   occlusion saw them and darkened the ground around and under them (about 1% of the pixels of the test scene). They
   are now drawn at the same point as the game's own. Other versions use a buffer drawn earlier and were not affected.
+- **Billboard displays baked** (1.7.8): block displays and text displays that face the camera (billboard center,
+  vertical or horizontal, the usual setting for server holograms) are now baked too. They are recorded once without
+  their rotation, and each frame every display is turned toward the camera with the game's own formula before its
+  vertices are copied, so the text is never laid out again. Their box for frustum and hide behind blocks is the
+  sphere the display can sweep while turning. 1024 billboard text displays: 60 to 618 FPS (1.21.8), 337 to 520 FPS
+  (26.3). They stay normal while a shader pack is on.
+- **Better Block Entities** (1.7.9): Fabulously Optimized ships Better Block Entities on 1.21.11 and 26.x. It
+  draws signs itself and asks the game for their text in a form that Voltum's baked signs did not give, which
+  crashed the game as soon as a sign came into view. When Better Block Entities optimizes signs (or banners),
+  Voltum now leaves them to it and keeps baking heads, banners and entities. Tested with the full Fabulously
+  Optimized pack on every supported version.
+- **Glass block displays with ImmediatelyFast on 1.21.11** (1.7.9): since 1.7.7, Voltum draws translucent block
+  displays (glass, stained glass) when the game empties its main buffer, as the game does. ImmediatelyFast replaces
+  that buffer with its own, which empties itself without going through the game's code, so these displays were not
+  drawn at all. Voltum now hooks the place where the game asks for the buffer to be emptied, whichever buffer it is.
+- **Less work in the game's block entity loop** (1.7.10): the trick used with Sodium since 1.5.6 now also works
+  without Sodium. In each visible section, the game's own loop over block entities gets a list without the baked
+  ones, except one per Voltum section, which draws the whole section. The filtered list is kept until a section is
+  baked or unbaked, and nothing is filtered while a block is being broken. Wall of 1056 signs without Sodium: about
+  2.4 million block entity visits skipped per second, world render time 0.14 to 0.09 ms per frame on 1.21.8; the
+  FPS change stays within noise on that wall (26.3 already spent only 0.02 ms there).
+- **Minecraft 26.4** (1.7.10): new jar for 26.4 and 26.4.1 (Vulkan by default). Same features as on 26.3, tested
+  with Vulkan and OpenGL, with improved transparency, with Sodium 0.9.4 and with Iris 1.12 and Complementary
+  Reimagined (glowing block displays keep their glow: Iris now gives block models their own ids, and Voltum keeps
+  them).
 
 ## Measures
 
@@ -384,28 +412,29 @@ The in-game client gametest (`./gradlew runClientGameTest`, `[FH]` lines in the 
    baked signs past the hide far distance are left to their section (`FH_CHANGE_ONLY=1` runs only this part);
 5. compares screenshots of 512 armor stands in armor, bare, as holograms and with arms holding enchanted swords,
    sea lanterns, clocks and shields, from two sides, and checks that the stands are baked (those holding a clock
-   stay out without rebuilding the others); on 26.3, 1024 cushions of every color on blocks and slabs, with armor stands sitting on them
+   stay out without rebuilding the others); on 26.3 and 26.4, 1024 cushions of every color on blocks and slabs, with armor stands sitting on them
    and with hidden names, from above, from the side, close, at the edge of the entity distance, behind a wall,
    while one named cushion is targeted (its name must show), after one is recolored and after one is broken;
    1024 block displays (12 kinds of blocks, rotated, scaled, some full bright) and 1024 text displays (default,
    colored and no background, shadow, left aligned, half opacity, three lines, gold text), from above, from the
    side, close, at the edge of the entity distance, behind a wall, after a change, during and after a
    transformation interpolation (left to vanilla, then baked again), with one text display seen through walls
-   (left to vanilla) and after one is removed; and block displays mixed with billboard text displays (left to
-   vanilla);
+   (left to vanilla) and after one is removed; block displays mixed with billboard text displays; and 1024
+   billboard block and text displays (center, vertical and horizontal, with entity rotations) through the same
+   views and changes;
 6. measures walls of 1056 heads, 1056 signs, 528 banners, 128 armor stands, 400 item displays, the first appearance of 1056 skins, the hide far
    heads setting, and (`FH_OCCLUSION_ONLY=1`) heads hidden behind a wall.
 
 `FH_GPU_BENCH=1` (walls of signs, banners and heads, still and walking: vanilla, 1.3.0 and the 1.2.0 path),
 `FH_STANDS_BENCH=1` (512 armor stands in armor, bare, and as holograms: screenshots, then vanilla against Voltum),
-`FH_CUSHIONS_BENCH=1` (26.3, the cushion screenshots, then vanilla against Voltum; `FH_CUSHION_SCENES`),
+`FH_CUSHIONS_BENCH=1` (26.3+, the cushion screenshots, then vanilla against Voltum; `FH_CUSHION_SCENES`),
 `FH_DISPLAYS_BENCH=1` (the display screenshots, then vanilla against Voltum; `FH_DISPLAY_SCENES`),
 `FH_MOVE_TESTS=1` (walks around a wall with glowing signs on one side and plain signs on the other, comparing each
 stop with vanilla, then flies around 512 armor stands and counts slow frames and GPU uploads; `FH_RENDER_DISTANCE`),
 `FH_CPU_BAKE=1` (forces the 1.2.0 path), `FH_OIT=1` (improved transparency on 26.3),
 `FH_BLOCKS_ONLY=1` (signs and banners only), `FH_BENCH_ONLY=1`, `FH_VISUAL_ONLY=1`, `FH_ROUNDS` and `FH_DIAG=1` narrow the run. `SHADER_PACK=<zip>` turns on that
 Iris shader pack (with Sodium and Iris in `EXTRA_MODS_DIR`), `SHADER_OPTIONS=<option=value;...>` sets its options. `EXTRA_CONFIG_DIR=<dir>` copies config files into the
-test game before it starts. A mod built with a newer Loom than the project's can be added with
+test game before it starts. `GRAPHICS_BACKEND=vulkan|opengl` picks the renderer (26.3 and later). A mod built with a newer Loom than the project's can be added with
 `JAVA_TOOL_OPTIONS=-Dfabric.addMods=<jar>`.
 
 ```bash

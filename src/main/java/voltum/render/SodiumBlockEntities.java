@@ -5,6 +5,7 @@ import voltum.bake.Bakeable;
 import voltum.bake.BakedBlocks;
 
 import java.util.Arrays;
+import java.util.List;
 
 public final class SodiumBlockEntities {
 
@@ -16,23 +17,27 @@ public final class SodiumBlockEntities {
 
     private static final class Filtered {
 
-        private final BlockEntity[] source;
+        private final Object source;
         private final Object[] sections;
-        private final BlockEntity[] kept;
+        private final Object kept;
+        private final int length;
+        private final int keptLength;
         private final int epoch;
         private int version;
 
-        private Filtered(BlockEntity[] source, Object[] sections, BlockEntity[] kept, int version, int epoch) {
+        private Filtered(Object source, Object[] sections, Object kept, int length, int keptLength, int version, int epoch) {
             this.source = source;
             this.sections = sections;
             this.kept = kept;
+            this.length = length;
+            this.keptLength = keptLength;
             this.version = version;
             this.epoch = epoch;
         }
 
         private boolean unchanged(BakedBlocks baked) {
-            for (int i = 0; i < source.length; i++) {
-                if (baked.bakedSection(source[i]) != sections[i]) {
+            for (int i = 0; i < length; i++) {
+                if (baked.bakedSection(get(source, i)) != sections[i]) {
                     return false;
                 }
             }
@@ -47,29 +52,46 @@ public final class SodiumBlockEntities {
         if (!enabled || blockEntities == null || blockEntities.length < 2 || BakedBlocks.INSTANCE.breakingBlocks()) {
             return blockEntities;
         }
+        return (BlockEntity[]) filtered(blockEntities, blockEntities[0], blockEntities.length);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static List<BlockEntity> filter(List<BlockEntity> blockEntities) {
+        if (!enabled || blockEntities == null || blockEntities.size() < 2 || BakedBlocks.INSTANCE.breakingBlocks()) {
+            return blockEntities;
+        }
+        return (List<BlockEntity>) filtered(blockEntities, blockEntities.get(0), blockEntities.size());
+    }
+
+    private static Object filtered(Object source, BlockEntity head, int length) {
         BakedBlocks baked = BakedBlocks.INSTANCE;
         int version = baked.bakeVersion();
-        Bakeable first = (Bakeable) blockEntities[0];
-        Filtered filtered = first.voltum$sodiumCache() instanceof Filtered cached && cached.source == blockEntities && cached.epoch == epoch ? cached : null;
+        Bakeable first = (Bakeable) head;
+        Filtered filtered = first.voltum$sodiumCache() instanceof Filtered cached && cached.source == source && cached.length == length
+                && cached.epoch == epoch ? cached : null;
         if (filtered != null && filtered.version != version && filtered.unchanged(baked)) {
             filtered.version = version;
         }
         if (filtered == null || filtered.version != version) {
-            filtered = build(baked, blockEntities, version);
+            filtered = build(baked, source, length, version);
             first.voltum$setSodiumCache(filtered);
         }
-        skipped += blockEntities.length - filtered.kept.length;
+        skipped += length - filtered.keptLength;
         return filtered.kept;
     }
 
-    private static Filtered build(BakedBlocks baked, BlockEntity[] blockEntities, int version) {
-        int length = blockEntities.length;
+    @SuppressWarnings("unchecked")
+    private static BlockEntity get(Object source, int index) {
+        return source instanceof BlockEntity[] array ? array[index] : ((List<BlockEntity>) source).get(index);
+    }
+
+    private static Filtered build(BakedBlocks baked, Object source, int length, int version) {
         Object[] sections = new Object[length];
         BlockEntity[] kept = new BlockEntity[length];
         int count = 0;
         int distinct = 0;
         for (int i = 0; i < length; i++) {
-            BlockEntity blockEntity = blockEntities[i];
+            BlockEntity blockEntity = get(source, i);
             Object section = baked.bakedSection(blockEntity);
             sections[i] = section;
             if (section == null) {
@@ -92,7 +114,15 @@ public final class SodiumBlockEntities {
             }
         }
         Arrays.fill(seen, 0, distinct, null);
-        return new Filtered(blockEntities, sections, count == length ? blockEntities : Arrays.copyOf(kept, count), version, epoch);
+        Object result;
+        if (count == length) {
+            result = source;
+        } else if (source instanceof BlockEntity[]) {
+            result = Arrays.copyOf(kept, count);
+        } else {
+            result = List.of(Arrays.copyOf(kept, count));
+        }
+        return new Filtered(source, sections, result, length, count, version, epoch);
     }
 
     public static int skipped() {

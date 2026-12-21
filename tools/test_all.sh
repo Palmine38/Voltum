@@ -22,6 +22,7 @@ for name in "${versions[@]}"; do
     [ -n "$GRADLE_ARGS" ] && extra+=($GRADLE_ARGS)
     echo "== $name ${extra[*]}"
     rm -rf "$dir/build/run/clientGameTest"
+    [ -n "$GRAPHICS_BACKEND" ] && extra+=("-Pgraphics_backend=$GRAPHICS_BACKEND")
     if [ -n "$EXTRA_CONFIG_DIR" ]; then mkdir -p "$dir/build/run/clientGameTest/config" && cp -r "$EXTRA_CONFIG_DIR"/. "$dir/build/run/clientGameTest/config/"; fi
     if [ -n "$EXTRA_RUN_MODS_DIR" ]; then mkdir -p "$dir/build/run/clientGameTest/mods" && cp "$EXTRA_RUN_MODS_DIR"/*.jar "$dir/build/run/clientGameTest/mods/"; fi
     log="test-results/$name.log"

@@ -4,7 +4,12 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.resources.Identifier;
 //#if MC >= 1.21.11
 import voltum.mixin.RenderTypeInvoker;
+//#if MC >= 26.4
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
+import net.minecraft.client.renderer.pipeline.variant.EntityRenderPipelineVariant;
+//#else
 import net.minecraft.client.renderer.RenderPipelines;
+//#endif
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 //#else
 import com.mojang.blaze3d.vertex.MeshData;
@@ -26,8 +31,12 @@ public final class UnsortedRenderType {
     }
 
     public static RenderType of(RenderType sorted, Identifier texture) {
+        //#if MC >= 26.4
+        RenderSetup setup = RenderSetup.builder(stage -> RenderPipelines.entity(new RenderPipelines.EntityParameters(EntityRenderPipelineVariant.TRANSLUCENT, stage)))
+        //#else
         RenderSetup setup = RenderSetup.builder(RenderPipelines.ENTITY_TRANSLUCENT)
-                //#if MC >= 26.3
+        //#endif
+                //#if MC >= 26.3 && MC < 26.4
                 .setOitPipelines(RenderPipelines.OIT_ENTITY)
                 //#endif
                 .withTexture("Sampler0", texture)

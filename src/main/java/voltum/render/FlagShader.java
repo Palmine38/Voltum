@@ -109,12 +109,20 @@ public final class FlagShader {
         if (INVALID.contains(pipeline)) {
             return null;
         }
+        //#if MC < 26.4
         if (RenderSystem.getCompiledPipelineNullable(pipeline) == null) {
             INVALID.add(pipeline);
             return null;
         }
+        //#endif
         return pipeline;
     }
+
+    //#if MC >= 26.4
+    public static void invalid(RenderPipeline pipeline) {
+        INVALID.add(pipeline);
+    }
+    //#endif
     //#else
     private static RenderPipeline pipeline(RenderPipeline base, Map<RenderPipeline, RenderPipeline> cache, String prefix) {
         RenderPipeline pipeline = cache.computeIfAbsent(base, b -> derive(b, prefix));
